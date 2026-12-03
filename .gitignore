@@ -4,6 +4,7 @@
 *.ini
 *.log
 Cluster/
+GEFS/
 
 Forecast_nn/darts_logs/*
 .idea/misc.xml

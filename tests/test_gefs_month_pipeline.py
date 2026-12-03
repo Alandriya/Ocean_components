@@ -46,6 +46,29 @@ class GEFSMonthlyTests(unittest.TestCase):
             self.assertEqual(atlas[0,0], nlon - int(90 / resolution))
             with self.assertRaises(ValueError): g.crop_global_to_atlantic(arr[1:],resolution)
 
+    def test_gdal_rewrapped_minus_180_origin(self):
+        for resolution in (0.25, 0.5):
+            rr, cc = g._global_grid_indices(resolution, -180.)
+            self.assertEqual(int(cc[0]), round(90/resolution))
+            self.assertEqual(int(cc[-1]), round(180/resolution))
+            self.assertTrue(np.allclose(90-np.asarray(rr)*resolution, np.linspace(80,0,161)))
+            native = np.broadcast_to(np.arange(round(360/resolution), dtype=np.float32)[None,:],
+                                     (round(180/resolution)+1,round(360/resolution)))
+            region = g.crop_global_to_atlantic(native,resolution,-180.)
+            self.assertEqual(region[0,0],round(90/resolution))
+            self.assertEqual(region[0,-1],round(180/resolution))
+            with self.assertRaisesRegex(ValueError,'longitude origin'):
+                g.crop_global_to_atlantic(native,resolution,90.)
+
+    def test_no_overlap_in_six_hour_flux_selection(self):
+        idx = []
+        for i,hr in enumerate(range(3,25,3),1):
+            a = (hr//6)*6 if hr%6==3 else hr-6
+            idx.append({'lead_h':hr, 'parameter':'LHTFL',
+                        'raw':f'{i}:{i*100}:d=2017031400:LHTFL:surface:{a}-{hr} hour ave fcst'})
+        selected=g.selection_for_days(idx,[1],'lhtfl_sfc','Days:1-10')
+        self.assertEqual([x['lead_h'] for x in selected],[6,12,18,24])
+
     def test_met_selects_only_6h_10m_not_100m(self):
         lines=[]
         i=1
@@ -67,6 +90,34 @@ class GEFSMonthlyTests(unittest.TestCase):
         td=g.dewpoint_from_q2(q,p)
         self.assertTrue(270 < td[0] < 300)
 
+    def test_project_data_root_follows_project_paths(self):
+        import project_paths
+        with TemporaryDirectory() as temp, patch.object(project_paths, "DATA_ROOT", Path(temp)):
+            self.assertEqual(g.default_data_root(), Path(temp))
+            self.assertEqual(g.default_outdir(), Path(temp)/"DATA"/"Forecast_1d"/"GEFS"/"raw")
+            self.assertEqual(g.default_processed_dir(), Path(temp)/"DATA"/"Forecast_1d"/"GEFS"/"processed")
+
+    def test_reuse_old_3h_plus_6h_cache_without_http(self):
+        with TemporaryDirectory() as temp:
+            folder=Path(temp)
+            oldhours=list(range(3,25,3))
+            raw=folder/"lhtfl_sfc_2017031400_c00_days01-10_h003-024_n08.grib2"
+            raw.write_bytes(msg()*len(oldhours))
+            (raw.with_suffix(".json")).write_text(json.dumps({
+                "hours": oldhours, "source_url": "https://noaa.example/lat.grib2"
+            }), encoding="utf-8")
+            requested=[6,12,18,24]
+            rows=[{"lead_h":h,"size":len(msg()), "start":0,"end":len(msg())-1,
+                   "raw":f"+{h}h"} for h in requested]
+            spec={"variable":"lhtfl_sfc", "segment":"Days:1-10",
+                  "url":"https://noaa.example/lat.grib2", "idx_url":"https://noaa.example/lat.idx",
+                  "rows":rows,"download_bytes":len(msg())*len(requested)}
+            target=folder/"lhtfl_sfc_2017031400_c00_days01-10_h006-024_n04.grib2"
+            self.assertTrue(g._reuse_cached_superset(spec,folder,target,target.with_suffix('.json'),
+                                                      '2017031400','c00'))
+            self.assertEqual(g.validate_concatenated_grib2(target,4)[0],4)
+            self.assertEqual(target.stat().st_size,len(msg())*4)
+
     def test_end_to_end_region_and_point_values(self):
         with TemporaryDirectory() as temp:
             root=Path(temp); (root/'DATA').mkdir()
@@ -85,8 +136,7 @@ class GEFSMonthlyTests(unittest.TestCase):
                     hours=[]
                     for day in range(1,15):
                         if (day<=10)!=(segment=='Days:1-10'):continue
-                        hours.extend(g.forecast_hours(day) if variable in g.FLUX_VARIABLES
-                                     else range((day-1)*24+6,day*24+1,6))
+                        hours.extend(g._six_hourly_flux_hours(day))
                     spec={'variable':variable,'segment':segment,'rows':[{'lead_h':i} for i in hours]}
                     path=root/f'{variable}_{segment.replace(":","_")}.grib2'
                     path.write_bytes(msg()*len(hours))
