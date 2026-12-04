@@ -75,6 +75,9 @@ def _worker(job: dict) -> tuple[int, int]:
 
     a = coerce_series(np.load(job["files"][0], mmap_mode="r", allow_pickle=False))
     b = coerce_series(np.load(job["files"][1], mmap_mode="r", allow_pickle=False))
+    if job.get("source_slice") is not None:
+        lo, hi = job["source_slice"]
+        a, b = a[lo:hi], b[lo:hi]
     first, stop = job["transitions"]
     if a.shape != b.shape or len(a) != job["observations"]:
         raise ValueError("The two input arrays do not have matching dimensions")
@@ -97,11 +100,12 @@ def _worker(job: dict) -> tuple[int, int]:
 
 def _has_complete_collections(root: Path, names, start_year, end_year,
                               first_label, last_label, n_bins, n_bins_2d,
-                              run_1d, run_2d, methods) -> bool:
+                              run_1d, run_2d, methods, samples_per_day=1) -> bool:
     """Verify only the selected NP/SP outputs before skipping calculation."""
     from Coefficients.collection import _aggregate_valid
 
-    base = root / "Coefficients" / f"{start_year}-{end_year}"
+    suffix = "_hourly" if samples_per_day == 24 else ""
+    base = root / "Coefficients" / f"{start_year}-{end_year}{suffix}"
     count = last_label - first_label + 1
     paths = []
     if run_1d:
@@ -158,6 +162,9 @@ def _scalar_worker_impl(job):
 
     filename = Path(job["file"])
     values = coerce_series(np.load(filename, mmap_mode="r", allow_pickle=False))
+    if job.get("source_slice") is not None:
+        lo, hi = job["source_slice"]
+        values = values[lo:hi]
     first, stop = job["transitions"]  # coefficient transitions in [first, stop)
     if not 1 <= first < stop <= len(values):
         raise ValueError(f"Invalid scalar transition range {first}:{stop} for {filename}")
@@ -275,6 +282,7 @@ def _run_scalar_period(
     files_path_prefix, source_files, mask, names, start_year, end_year,
     start_index, *, parallel_workers, methods, n_bins, n_components, n_init,
     chunk_transitions, dt, overwrite, delete_daily_after_collect, min_group_size,
+    samples_per_day=1, source_slice=None,
 ):
     """Independent scalar NP/SP workflow, preserving the project's output tree.
 
@@ -288,7 +296,8 @@ def _run_scalar_period(
 
     root = Path(files_path_prefix).resolve()
     inputs = _unique_scalar_inputs(tuple(names), tuple(source_files))
-    period = f"{start_year}-{end_year}"
+    suffix = "_hourly" if samples_per_day == 24 else ""
+    period = f"{start_year}-{end_year}{suffix}"
     if not isinstance(n_bins, int) or n_bins < 1:
         raise ValueError("n_bins must be positive for the scalar estimator")
     if not isinstance(chunk_transitions, int) or chunk_transitions < 1:
@@ -298,7 +307,7 @@ def _run_scalar_period(
     if min_group_size < 2 or dt <= 0:
         raise ValueError("min_group_size must be >=2 and dt must be positive")
     # Retain existing coefficients, in particular the working 2D results.
-    period_dir(root, start_year, end_year)
+    period_dir(root, start_year, end_year, samples_per_day=samples_per_day)
     results = {}
     jobs = []
     pending = []
@@ -310,6 +319,8 @@ def _run_scalar_period(
           f"chunk transitions={chunk_transitions}", flush=True)
     for name, filename in inputs.items():
         series = coerce_series(np.load(filename, mmap_mode="r", allow_pickle=False))
+        if source_slice is not None:
+            series = series[slice(*source_slice)]
         n_obs = int(len(series))
         first_label = start_index + 1
         last_label = start_index + n_obs - 1
@@ -348,7 +359,7 @@ def _run_scalar_period(
                     if mask is not None else None,
                     n_components=n_components, n_init=n_init,
                     min_group_size=min_group_size, chunk_transitions=chunk_transitions,
-                    dt=dt, overwrite=overwrite,
+                    dt=dt, overwrite=overwrite, source_slice=source_slice,
                 ))
         del series
 
@@ -425,12 +436,15 @@ def run_parallel_period(
     n_components=3,
     n_init=10,
     chunk_transitions=7,
-    dt=1.0,
+    dt=None,
     run_1d=False,
     run_2d=True,
     overwrite=False,
     delete_daily_after_collect=True,
     min_group_size=2,
+    samples_per_day=1,
+    first_date=None,
+    last_date=None,
 ):
     """Estimate and merge only the requested NP/SP methods in parallel.
 
@@ -481,6 +495,37 @@ def run_parallel_period(
     from Coefficients import runner
 
     methods = normalize_methods(methods)
+    if samples_per_day not in (1, 24):
+        raise ValueError("samples_per_day must be 1 or 24")
+    dt = 1.0 / samples_per_day if dt is None else float(dt)
+    source_slice = None
+    if samples_per_day == 24:
+        from Data_processing.io import read_field_timestamps
+        if not np.isclose(dt, 1.0 / 24):
+            raise ValueError("Hourly dt must be 1/24 days")
+        timestamps = [read_field_timestamps(files_path_prefix, p) for p in source_files]
+        if not timestamps or any(not np.array_equal(timestamps[0], t) for t in timestamps[1:]):
+            raise ValueError("Hourly coefficient inputs must have identical timestamps")
+        dates = timestamps[0]
+        for path in source_files:
+            values = coerce_series(np.load(path, mmap_mode="r", allow_pickle=False))
+            if len(values) != len(dates):
+                raise ValueError(f"Hourly data/timestamp length mismatch: {path}")
+            del values
+        left = dates[0] if first_date is None else np.datetime64(first_date, "D").astype("datetime64[h]")
+        right = dates[-1] + np.timedelta64(1, "h") if last_date is None else (np.datetime64(last_date, "D") + np.timedelta64(1, "D")).astype("datetime64[h]")
+        if left < dates[0] or right > dates[-1] + np.timedelta64(1, "h") or right <= left:
+            raise ValueError("Hourly coefficient date range outside available coverage")
+        lo, hi = map(int, np.searchsorted(dates, [left, right]))
+        # Include the preceding observation when available so the first selected
+        # endpoint receives its proper one-hour increment.
+        lo = max(0, lo - 1)
+        if hi - lo < 2:
+            raise ValueError("At least two hourly observations are required")
+        source_slice = (lo, hi)
+        start_index = int((dates[lo] - np.datetime64("1979-01-01", "h")) / np.timedelta64(1, "h")) + 1
+    elif first_date is not None or last_date is not None:
+        raise ValueError("Date selection is supported for hourly coefficients only")
     if run_1d and run_2d and (len(names) != 2 or names[0] == names[1]):
         raise ValueError("Simultaneous 1D+2D mode requires two distinct variables")
     if run_1d:
@@ -491,7 +536,8 @@ def run_parallel_period(
             chunk_transitions=chunk_transitions, dt=dt,
             overwrite=overwrite,
             delete_daily_after_collect=delete_daily_after_collect,
-            min_group_size=min_group_size,
+            min_group_size=min_group_size, samples_per_day=samples_per_day,
+            source_slice=source_slice,
         )
         if not run_2d:
             return scalar
@@ -504,7 +550,8 @@ def run_parallel_period(
             chunk_transitions=chunk_transitions, dt=dt,
             run_1d=False, run_2d=True, overwrite=overwrite,
             delete_daily_after_collect=delete_daily_after_collect,
-            min_group_size=min_group_size,
+            min_group_size=min_group_size, samples_per_day=samples_per_day,
+            first_date=first_date, last_date=last_date,
         )
         return {**scalar, **bivariate}
     root = Path(files_path_prefix).resolve()
@@ -512,6 +559,8 @@ def run_parallel_period(
     if len(files) != 2 or not all(Path(f).is_file() for f in files):
         raise FileNotFoundError("Two existing input .npy files are required")
     a, b = (coerce_series(np.load(path, mmap_mode="r", allow_pickle=False)) for path in files)
+    if source_slice is not None:
+        a, b = a[slice(*source_slice)], b[slice(*source_slice)]
     if a.shape != b.shape or len(a) < 2:
         raise ValueError("Both time series must have the same shape and >=2 observations")
     if not run_1d and not run_2d:
@@ -520,14 +569,15 @@ def run_parallel_period(
         raise ValueError("parallel_workers must be a positive integer")
     first_label = start_index + 1
     last_label = start_index + len(a) - 1
-    modern = root / "Coefficients" / f"{start_year}-{end_year}"
-    old = root / "Coefficients" / f"aligned_{start_year}-{end_year}"
+    suffix = "_hourly" if samples_per_day == 24 else ""
+    modern = root / "Coefficients" / f"{start_year}-{end_year}{suffix}"
+    old = root / "Coefficients" / f"aligned_{start_year}-{end_year}{suffix}"
     if old.exists() and modern.exists():
         raise FileExistsError(f"Both period folders exist: {old} and {modern}")
 
     if not overwrite and _has_complete_collections(
         root, names, start_year, end_year, first_label, last_label,
-        n_bins, n_bins_2d, run_1d, run_2d, methods,
+        n_bins, n_bins_2d, run_1d, run_2d, methods, samples_per_day,
     ):
         print(f"All {methods} aggregate outputs exist; skipping daily estimation.", flush=True)
     else:
@@ -536,7 +586,7 @@ def run_parallel_period(
         if not uses_compact and modern.exists():
             modern.rename(old)
         if uses_compact and old.exists():
-            period_dir(root, start_year, end_year)
+            period_dir(root, start_year, end_year, samples_per_day=samples_per_day)
 
         settings = dict(
             files_path_prefix=str(root), mask=np.asarray(mask), names=tuple(names),
@@ -546,9 +596,10 @@ def run_parallel_period(
             chunk_transitions=chunk_transitions, dt=dt,
             min_group_size=min_group_size, run_1d=run_1d, run_2d=run_2d,
             methods=methods, overwrite=overwrite, resume=True,
+            samples_per_day=samples_per_day,
         )
         ranges = split_transition_ranges(len(a), parallel_workers)
-        jobs = [dict(files=files, observations=len(a), transitions=part, settings=settings)
+        jobs = [dict(files=files, observations=len(a), transitions=part, settings=settings, source_slice=source_slice)
                 for part in ranges]
         for idx, (first, stop) in enumerate(ranges, start=1):
             print(f"Process {idx}/{len(ranges)}: coefficient labels "
@@ -566,14 +617,14 @@ def run_parallel_period(
                     if future.result() != expected:
                         raise RuntimeError(f"Unexpected process output for {expected}")
         # This move is performed after all processes finish successfully.
-        period_dir(root, start_year, end_year)
+        period_dir(root, start_year, end_year, samples_per_day=samples_per_day)
 
     merged = collect_period_coefficients(
         str(root), names=tuple(names), start_year=start_year, end_year=end_year,
         start_label=first_label, end_label=last_label,
         n_bins=n_bins, n_bins_2d=n_bins_2d, run_1d=run_1d, run_2d=run_2d,
         methods=methods, overwrite=overwrite,
-        delete_daily=delete_daily_after_collect,
+        delete_daily=delete_daily_after_collect, samples_per_day=samples_per_day,
     )
     expected = set()
     if run_1d:

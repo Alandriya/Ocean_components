@@ -24,11 +24,16 @@ def data_root(override=None) -> Path:
     return Path(DATA_ROOT).expanduser().resolve()
 
 
-def dataset_dir(override=None, root_override=None) -> Path:
+def dataset_dir(override=None, root_override=None, *, samples_per_day=1, period_label="1979-2026") -> Path:
     """Construct the point-series dataset directory."""
     if override is not None:
         return Path(override).expanduser().resolve()
-    return data_root(root_override) / "DATA" / "Forecast_1d" / DEFAULT_SUBDIR
+    if samples_per_day not in (1, 24):
+        raise ValueError("samples_per_day must be 1 or 24")
+    if samples_per_day == 24 and (len(period_label) != 9 or not period_label.replace("-", "").isdigit() or period_label[4] != "-"):
+        raise ValueError("period_label must be YYYY-YYYY")
+    subdir = DEFAULT_SUBDIR if samples_per_day == 1 else f"atlantic15_native_{period_label}_hourly"
+    return data_root(root_override) / "DATA" / "Forecast_1d" / subdir
 
 
 def results_dir(override=None, root_override=None) -> Path:
@@ -81,7 +86,7 @@ def split_dates(n_dates: int, *, val_days: int = 730, test_days: int = 365,
 
 class PointDataset:
     """Container for point dataset state and associated operations."""
-    def __init__(self, path):
+    def __init__(self, path, *, samples_per_day=1):
         """Initialize Point Dataset with ``path``."""
         self.path = Path(path).expanduser().resolve()
         centers_path = self.path / "centers.npy"
@@ -98,9 +103,15 @@ class PointDataset:
             raise ValueError("Date count does not match center series length")
         if self.dates.dtype.kind != "M":
             raise TypeError("dates.npy must contain numpy datetime64 values")
-        self.dates = self.dates.astype("datetime64[D]")
-        if not np.all(np.diff(self.dates).astype("timedelta64[D]").astype(int) == 1):
-            raise ValueError("Expected consecutive daily timestamps with no gaps")
+        if samples_per_day not in (1, 24):
+            raise ValueError("samples_per_day must be 1 or 24")
+        self.samples_per_day = samples_per_day
+        unit = "h" if samples_per_day == 24 else "D"
+        if samples_per_day == 24 and self.dates.dtype != np.dtype("datetime64[h]"):
+            raise ValueError("Expected hourly timestamps, not daily dates")
+        self.dates = self.dates.astype(f"datetime64[{unit}]")
+        if np.isnat(self.dates).any() or not np.all(np.diff(self.dates) == np.timedelta64(1, unit)):
+            raise ValueError("Expected consecutive timestamps with no gaps")
         points_file = self.path / "points.json"
         if not points_file.is_file():
             raise FileNotFoundError(f"Missing points.json in {self.path}")
@@ -123,5 +134,5 @@ class PointDataset:
 
     def get_splits(self, val_days=730, test_days=365, in_len=30, out_len=DEFAULT_HORIZON):
         """Return splits for the data workflow."""
-        return split_dates(self.n_dates, val_days=val_days, test_days=test_days,
+        return split_dates(self.n_dates, val_days=val_days * self.samples_per_day, test_days=test_days * self.samples_per_day,
                            in_len=in_len, out_len=out_len)

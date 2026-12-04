@@ -54,6 +54,12 @@ def run_selected_task(task, **settings):
     n_bins_2d = settings["n_bins_2d"]
     overwrite = settings["overwrite"]
     periods = settings.get("periods", PERIODS)
+    samples_per_day = settings.get("samples_per_day", 1)
+    if samples_per_day not in (1, 24):
+        raise ValueError("samples_per_day must be 1 or 24")
+    if samples_per_day == 24 and task not in ("grib", "coefficients", "extract_1d_series", "extract_1d_features",
+                                             "quantile_hourly", "quantile_hourly_resampling"):
+        raise ValueError(f"{task}: hourly resolution is not supported by this task")
 
     if task == "quantile_hourly_resampling":
         from Coefficients.quantile_resampling import run_quantile_hourly_resampling
@@ -281,8 +287,10 @@ def run_selected_task(task, **settings):
         )
     elif task == "coefficients":
         coefficient_methods = normalize_methods(settings.get("coefficient_methods", "both"))
-        offset = start_label(start_year)
+        offset = start_label(start_year, samples_per_day)
         if settings["diagnostic_only"]:
+            if samples_per_day == 24:
+                raise ValueError("Use the existing quantile_hourly diagnostic task for hourly data")
             array1 = load_field(root, names[0], start_year, end_year)
             array2 = load_field(root, names[1], start_year, end_year)
             return diagnose_joint_groups(
@@ -298,7 +306,7 @@ def run_selected_task(task, **settings):
         source_files = []
         for name in names:
             file = next((candidate for candidate in
-                         field_candidates(root, name, start_year, end_year)
+                         field_candidates(root, name, start_year, end_year, samples_per_day=samples_per_day)
                          if candidate.is_file()), None)
             if file is None:
                 raise FileNotFoundError(f"Missing input NPY for variable {name}")
@@ -318,7 +326,10 @@ def run_selected_task(task, **settings):
             n_components=settings["n_components"],
             n_init=settings["n_init"],
             chunk_transitions=settings["chunk_transitions"],
-            dt=settings["dt"],
+            dt=(1.0 / samples_per_day if samples_per_day == 24 else settings["dt"]),
+            samples_per_day=samples_per_day,
+            first_date=settings.get("coefficient_first_date") if samples_per_day == 24 else None,
+            last_date=settings.get("coefficient_last_date") if samples_per_day == 24 else None,
             run_1d=settings["run_1d"],
             run_2d=settings["run_2d"],
             overwrite=overwrite,
@@ -480,6 +491,9 @@ def run_selected_task(task, **settings):
             variables=settings.get("grib_variables", ("avg_ishf", "avg_slhtf")),
             period_label=f"{start_year}-{end_year}",
             hours=settings.get("grib_hours", (0, 6, 12, 18)),
+            samples_per_day=samples_per_day,
+            start_date=settings.get("grib_start_date"),
+            end_date=settings.get("grib_end_date"),
             spatial_stride=settings.get("grib_spatial_stride", "auto"),
             mask=ocean_mask,
             flux_units=settings.get("grib_flux_units", "native"),
@@ -539,7 +553,9 @@ def run_selected_task(task, **settings):
             points_file=Path(points_file) if points_file else
             Path(__file__).resolve().parent / "Forecast_1d" / "points.json",
             destination=Path(output_dir) if output_dir else
-            data_root / "DATA" / "Forecast_1d" / DEFAULT_SUBDIR,
+            data_root / "DATA" / "Forecast_1d" / (DEFAULT_SUBDIR if samples_per_day == 1 else f"atlantic15_native_{start_year}-{end_year}_hourly"),
+            samples_per_day=samples_per_day,
+            period_label=f"{start_year}-{end_year}" if samples_per_day == 24 else "1979-2026",
             chunk_days=int(settings.get("extract_1d_chunk_days", 64)),
             overwrite=bool(settings.get("extract_1d_overwrite", False)),
             dry_run=bool(settings.get("extract_1d_dry_run", False)),
@@ -548,8 +564,12 @@ def run_selected_task(task, **settings):
         from Forecast_1d.build_history_features import build
         return build(
             data_root=Path(root),
+            samples_per_day=samples_per_day,
+            period_label=f"{start_year}-{end_year}" if samples_per_day == 24 else "1979-2026",
+            dataset=settings.get("extract_1d_output_dir"),
+            feature_set=settings.get("forecast_feature_set", "all"),
             allow_trim=True,
-            overwrite=False,
+            overwrite=bool(settings.get("extract_1d_features_overwrite", False)),
             dry_run=False,
         )
     elif task == "copula_quintiles":
@@ -570,8 +590,7 @@ def run_selected_task(task, **settings):
 def main():
     """Configure numerical workflows and run the selected task."""
     files_path_prefix = SHARED_DATA_PREFIX
-    start_year = 19792026  # default: full period; 1979 for the first decade
-
+    start_year = 1979  # default: full period; 1979 for the first decade
     # --------------------------------------------------------------------------
     # STATIONARY SPATIAL DIAGNOSTICS: anomalies, quintiles, daily classes.
     # task = "stationary_spatial"
@@ -689,6 +708,8 @@ def main():
     run_2d = True
     diagnostic_only = False
     diagnostic_days = 7
+    coefficient_first_date = None  # hourly only; e.g. "1979-01-01"
+    coefficient_last_date = None   # inclusive day, e.g. "1979-01-07"
     chunk_transitions = 7
     parallel_workers = 8
     delete_daily_after_collect = False
@@ -728,7 +749,7 @@ def main():
     fp2d_validation_npzs = None  # Optional explicit list of existing *_stationary_wide_stencil.npz paths
 
     # NEW FOLLOW-UP VALIDATION (read-only for existing results).
-    task = "fp_followup_validate"
+    # task = "fp_followup_validate"
     fp_followup_mode = "all"  # "wide_ou", "hybrid", "all"
     fp_followup_wide_sizes = (40, 60, 80, 100)
     fp_followup_radius = 9
@@ -814,17 +835,27 @@ def main():
     copula_quintile_hybrid_reference = (1979, 2026)
 
     # --------------------------------------------------------------------------
-    # task = "grib"
-    grib_files = (Path(files_path_prefix) / "DATA" / "GRIB" / "4d_2019-2026.grib",)
-    # grib_variables = ("avg_ishf", "avg_slhtf")
-    grib_variables = ("u10", "v10", "t2m", "d2m",)
-    grib_hours = (0, 6, 12, 18)
+    task = "grib"
+    grib_files = (
+        Path(files_path_prefix) / "DATA" / "GRIB" / "sensible_1979-1989_hourly.grib",
+        Path(files_path_prefix) / "DATA" / "GRIB" / "latent_1979-1989_hourly.grib",
+    )
+
+    grib_variables = ("avg_ishf", "avg_slhtf")
+    # grib_variables = ("u10", "v10", "t2m", "d2m",)
+    # grib_hours = (0, 6, 12, 18)  # grouped only; hourly always uses 0..23 UTC
+    grib_hours = tuple(range(24))
+
+    grib_start_date = None
+    grib_end_date = None
     grib_spatial_stride = "auto"
-    grib_flux_units = "native"
+    # grib_flux_units = "native"
+    grib_flux_units = "W_m-2"
     grib_output_dtype = "float32"
     grib_sum_dtype = "float64"
-    grib_derive_flux = False
-    grib_overwrite = True
+    grib_derive_flux = True
+    grib_overwrite = False
+    samples_per_day = 24  # 1 = grouped (old workflow), 24 = hourly (no grouping)
     # --------------------------------------------------------------------------
     # task = "grib-check"
     grib_check_old = "DATA/Fluxes/Sensible_1979-1989_grouped_old.npy"
@@ -843,6 +874,8 @@ def main():
     extract_1d_dry_run = False  # Set True to validate inputs without writing.
 
     # task = "extract_1d_features"
+    forecast_feature_set = "all" if samples_per_day == 1 else "flux"  # flux / era5 / all
+    extract_1d_features_overwrite = False
     # ==========================================================================
     # SHARED SETTINGS: preserved from the current GitHub entrypoint.
     end_year = start_year + 10
@@ -859,8 +892,8 @@ def main():
     n_bins_2d = 12
     n_components = 3
     n_init = 10
-    dt = 1.0
-    overwrite = True  # the original numerical-task default; spatial_refresh is separate
+    dt = 1.0 / samples_per_day  # time unit: days
+    overwrite = samples_per_day == 1  # preserve daily default; hourly resumes
     spectral_variables = ("Flux", "SST", "Pressure")
 
     mask = (load_water_mask(read_ocean_mask(files_path_prefix))

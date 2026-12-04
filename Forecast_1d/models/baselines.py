@@ -44,7 +44,11 @@ def calendar_index(dates):
     month = (m - y.astype('datetime64[M]')).astype(int)
     day = (dates.astype('datetime64[D]') - m.astype('datetime64[D]')).astype(int)
     offsets = np.array([0,31,60,91,121,152,182,213,244,274,305,335])
-    return offsets[month] + day
+    index = offsets[month] + day
+    if dates.dtype == np.dtype("datetime64[h]"):
+        hour = (dates - dates.astype("datetime64[D]")).astype("timedelta64[h]").astype(int)
+        index = index * 24 + hour
+    return index
 
 
 def fit_seasonal(values, dates, train_end, radius=15):
@@ -53,13 +57,14 @@ def fit_seasonal(values, dates, train_end, radius=15):
         raise ValueError('Invalid climatology radius')
     x = np.asarray(values[:train_end], dtype=np.float64)
     day = calendar_index(dates[:train_end])
-    sums = np.zeros((366,*x.shape[1:]))
+    slots = 24 if dates.dtype == np.dtype("datetime64[h]") else 1
+    sums = np.zeros((366 * slots,*x.shape[1:]))
     counts = np.zeros_like(sums)
     valid = np.isfinite(x)
     np.add.at(sums, day, np.where(valid,x,0.0))
     np.add.at(counts, day, valid)
-    smoothed_sums = sum(np.roll(sums,k,axis=0) for k in range(-radius,radius+1))
-    smoothed_counts = sum(np.roll(counts,k,axis=0) for k in range(-radius,radius+1))
+    smoothed_sums = sum(np.roll(sums,k * slots,axis=0) for k in range(-radius,radius+1))
+    smoothed_counts = sum(np.roll(counts,k * slots,axis=0) for k in range(-radius,radius+1))
     # Short synthetic records may lack some months; use train-only overall means.
     total = counts.sum(axis=0)
     if np.any(total == 0):

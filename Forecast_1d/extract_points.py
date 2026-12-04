@@ -39,9 +39,10 @@ def _read_project_data_root() -> Path:
     return Path(DATA_ROOT).expanduser()
 
 
-def _source_path(root: Path, channel: str) -> Path:
+def _source_path(root: Path, channel: str, *, period_label=PERIOD, samples_per_day=1) -> Path:
     """Compute source path for extract points from ``root``, ``channel``."""
-    return root / 'DATA' / 'Fluxes' / f'{channel}_{PERIOD}_grouped.npy'
+    suffix = 'hourly' if samples_per_day == 24 else 'grouped'
+    return root / 'DATA' / 'Fluxes' / f'{channel}_{period_label}_{suffix}.npy'
 
 
 def _inspect_source(path: Path) -> tuple[np.ndarray, str, int]:
@@ -195,10 +196,15 @@ def _rename_with_retry(source: Path, destination: Path, *, attempts: int = 6):
 
 
 def extract(data_root: Path, points_file: Path, destination: Path, *,
-            chunk_days: int = 64, overwrite: bool = False, dry_run: bool = False):
+            chunk_days: int = 64, overwrite: bool = False, dry_run: bool = False,
+            samples_per_day: int = 1, period_label: str = PERIOD):
     """Extract the requested extract points data using the supplied inputs."""
     root = Path(data_root).expanduser()
     destination = Path(destination).expanduser()
+    if samples_per_day not in (1, 24):
+        raise ValueError('samples_per_day must be 1 or 24')
+    if samples_per_day == 24 and not destination.name.endswith('_hourly'):
+        raise ValueError('Hourly point dataset destination must end with _hourly')
     if not root.is_dir():
         raise FileNotFoundError(f'DATA_ROOT is not a directory: {root}. Check project_paths.py')
     if chunk_days < 1:
@@ -208,28 +214,42 @@ def extract(data_root: Path, points_file: Path, destination: Path, *,
     points = _validate_points(points_file, water)
     inputs = {}
     lengths = {}
+    hourly_dates = {}
     for channel in CHANNEL_NAMES:
-        path = _source_path(root, channel)
+        path = _source_path(root, channel, period_label=period_label, samples_per_day=samples_per_day)
         data, layout, length = _inspect_source(path)
         inputs[channel] = (path, data, layout)
         lengths[channel] = length
+        if samples_per_day == 24:
+            from Data_processing.io import read_field_timestamps
+            hourly_dates[channel] = read_field_timestamps(root, path)
+            if len(hourly_dates[channel]) != length:
+                raise ValueError(f'{path}: timestamp/array length mismatch')
         print(f'[source] {channel}: {path} shape={data.shape}, layout={layout}, dtype={data.dtype}', flush=True)
     if lengths['sensible'] != lengths['latent']:
         raise ValueError(f'Sensible/latent dates do not align: {lengths}')
     n_time = lengths['sensible']
-    last_date = BASE_DATE + timedelta(days=n_time-1)
-    if last_date.year > 2026:
-        raise ValueError(f'Period {PERIOD} input includes days after 2026: last={last_date}')
+    if samples_per_day == 24:
+        if not np.array_equal(hourly_dates['sensible'], hourly_dates['latent']):
+            raise ValueError('Sensible/latent hourly timestamps do not align')
+        dates = hourly_dates['sensible']
+    else:
+        last_date = BASE_DATE + timedelta(days=n_time-1)
+        if last_date.year > 2026:
+            raise ValueError(f'Period {PERIOD} input includes days after 2026: last={last_date}')
+        dates = np.datetime64(BASE_DATE.isoformat(), 'D') + np.arange(n_time, dtype='timedelta64[D]')
+    first_date, last_date = str(dates[0]), str(dates[-1])
     unique, inverse = _unique_pixels(points)
     bytes_est = n_time * len(points) * len(CHANNEL_NAMES) * PATCH_WIDTH**2 * 4
-    print(f'[preflight] {n_time} days, {BASE_DATE}..{last_date}; points={len(points)}, '
+    print(f'[preflight] {n_time} observations, {first_date}..{last_date}; points={len(points)}, '
           f'water_21x21=OK; patches={PATCH_WIDTH}x{PATCH_WIDTH}; '
           f'~{bytes_est / 2**20:.1f} MiB main array; output={destination}', flush=True)
     if destination.exists() and not overwrite:
         raise FileExistsError(f'Output already exists: {destination}. Use --overwrite explicitly to rebuild.')
     if dry_run:
         print('[dry-run] Inputs and offshore masks validated; no output files created.', flush=True)
-        return {'n_days': n_time, 'last_date': last_date.isoformat(), 'destination': str(destination)}
+        return {'n_days': n_time // samples_per_day, 'n_dates': n_time,
+                'last_date': last_date, 'destination': str(destination)}
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = destination.parent / f'.{destination.name}.building-{uuid.uuid4().hex[:12]}'
@@ -275,23 +295,24 @@ def extract(data_root: Path, points_file: Path, destination: Path, *,
                         means[w][begin:end, :, c] = avg
                         stds[w][begin:end, :, c] = sd
                 if begin == 0 or end == n_time or end % (chunk_days*20) == 0:
-                    print(f'[extract] days {end}/{n_time} ({100*end/n_time:.1f}%)', flush=True)
+                    print(f'[extract] observations {end}/{n_time} ({100*end/n_time:.1f}%)', flush=True)
         finally:
             # Even if the loop fails, release every writable mapping before
             # Windows attempts to delete or rename the temporary directory.
             _close_output_memmaps(writers)
             writers.clear()
 
-        dates = np.datetime64(BASE_DATE.isoformat(), 'D') + np.arange(n_time, dtype='timedelta64[D]')
         np.save(staging/'dates.npy', dates, allow_pickle=False)
         np.save(staging/'patch_mask_15x15.npy',
                 np.ones((len(points), PATCH_WIDTH, PATCH_WIDTH), dtype=np.uint8), allow_pickle=False)
         _write_points_csv(staging/'points.csv', points)
         shutil.copyfile(points_file, staging/'points.json')
         metadata = {
-            'description': f'Unnormalized raw daily flux series; {len(points)} offshore locations; no train/val/test split',
-            'base_date': BASE_DATE.isoformat(),
-            'last_date': last_date.isoformat(),
+            'description': f'Unnormalized raw flux series; {len(points)} offshore locations; no train/val/test split',
+            'base_date': first_date,
+            'last_date': last_date,
+            'samples_per_day': samples_per_day,
+            'period_label': period_label,
             'n_dates': n_time,
             'channels': list(CHANNEL_NAMES),
             'grid_shape': list(GRID),
@@ -360,6 +381,8 @@ def main(argv=None):
     parser.add_argument('--points', type=Path, default=Path(__file__).with_name('points.json'))
     parser.add_argument('--output', type=Path, default=None)
     parser.add_argument('--chunk-days', type=int, default=64)
+    parser.add_argument('--samples-per-day', type=int, choices=(1, 24), default=1)
+    parser.add_argument('--period', default=PERIOD)
     parser.add_argument('--overwrite', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
@@ -372,9 +395,11 @@ def main(argv=None):
                          f'expected {args.expected_data_root}. Set active DATA_ROOT in project_paths.py.')
     if args.output is None and args.points.resolve() != Path(__file__).with_name('points.json').resolve():
         parser.error('A custom --points file requires an explicit --output directory')
-    destination = args.output or data_root / 'DATA' / 'Forecast_1d' / DEFAULT_SUBDIR
+    subdir = DEFAULT_SUBDIR if args.samples_per_day == 1 else f'atlantic15_native_{args.period}_hourly'
+    destination = args.output or data_root / 'DATA' / 'Forecast_1d' / subdir
     extract(data_root, args.points, destination, chunk_days=args.chunk_days,
-            overwrite=args.overwrite, dry_run=args.dry_run)
+            overwrite=args.overwrite, dry_run=args.dry_run,
+            samples_per_day=args.samples_per_day, period_label=args.period)
 
 
 if __name__ == '__main__':

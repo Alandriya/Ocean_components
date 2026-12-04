@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -41,7 +42,7 @@ def read_ocean_mask(files_path_prefix, spatial_shape=GRID_SHAPE):
     return np.frombuffer(raw[:size], dtype=np.bool_).reshape(spatial_shape).copy()
 
 
-def field_candidates(root, name, start_year, end_year):
+def field_candidates(root, name, start_year, end_year, *, samples_per_day=1):
     """Return supported input paths without assuming a single naming convention.
 
     Parameters
@@ -58,17 +59,54 @@ def field_candidates(root, name, start_year, end_year):
     list of Path
         Candidate paths in priority order.
     """
+    if samples_per_day not in (1, 24):
+        raise ValueError("samples_per_day must be 1 or 24")
     if name not in VARIABLE_DIRS:
         raise ValueError(f"Unknown variable: {name}")
     folder = VARIABLE_DIRS[name]
     period = f"{start_year}-{end_year}"
     aliases = ("PRESS", "Pressure") if name == "Pressure" else (name,)
-    return [Path(root) / base / folder / pattern.format(name=alias, period=period)
+    suffix = "hourly" if samples_per_day == 24 else "grouped"
+    return [Path(root) / base / folder / pattern.format(name=alias, period=period, suffix=suffix)
             for base in ("DATA", "") for alias in aliases
-            for pattern in ("{name}_{period}_grouped.npy", "{name}_grouped_{period}.npy")]
+            for pattern in ("{name}_{period}_{suffix}.npy", "{name}_{suffix}_{period}.npy")]
 
 
-def load_field(files_path_prefix, name, start_year, end_year, spatial_shape=GRID_SHAPE):
+def read_field_timestamps(root, path, *, samples_per_day=24):
+    """Read the actual timestamp index of a converted hourly array; never infer it."""
+    if samples_per_day != 24:
+        raise ValueError("Explicit hourly metadata is required here")
+    path = Path(path)
+    metadata_root = Path(root) / "DATA" / "ERA5_metadata"
+    matches = []
+    for meta in metadata_root.glob("ERA5_*_hourly_metadata.json"):
+        report = json.loads(meta.read_text(encoding="utf-8"))
+        declared = [v.get("path", "") for v in report.get("variables", {}).values()]
+        declared.append(report.get("flux_sum") or "")
+        if path.name not in [str(v).replace("\\", "/").split("/")[-1] for v in declared]:
+            continue
+        label = meta.name.removesuffix("_metadata.json")
+        raw = np.load(metadata_root / f"{label}_dates.npy", allow_pickle=False)
+        if (raw.dtype != np.dtype("datetime64[h]") or raw.ndim != 1 or len(raw) < 2 or
+                np.isnat(raw).any() or np.any(np.diff(raw) != np.timedelta64(1, "h")) or
+                report.get("output_samples_per_day") != 24 or report.get("n_observations") != len(raw) or
+                report.get("actual_first_timestamp") != str(raw[0]) or report.get("actual_last_timestamp") != str(raw[-1])):
+            raise ValueError(f"Invalid hourly timestamp metadata: {meta}")
+        lat = np.load(metadata_root / f"{label}_latitudes.npy", allow_pickle=False)
+        lon = np.load(metadata_root / f"{label}_longitudes.npy", allow_pickle=False)
+        expected_lat = 80.0 - 0.5 * np.arange(GRID_SHAPE[0])[:, None]
+        expected_lon = -90.0 + 0.5 * np.arange(GRID_SHAPE[1])[None, :]
+        if (lat.shape != GRID_SHAPE or lon.shape != GRID_SHAPE or
+                not np.allclose(lat, expected_lat, atol=1e-5, rtol=0) or
+                not np.allclose((lon - expected_lon + 180) % 360 - 180, 0, atol=1e-5, rtol=0)):
+            raise ValueError(f"Hourly grid does not match project mask: {meta}")
+        matches.append(raw)
+    if len(matches) != 1:
+        raise ValueError(f"Expected one hourly metadata manifest for {path.name}, got {len(matches)}")
+    return matches[0]
+
+
+def load_field(files_path_prefix, name, start_year, end_year, spatial_shape=GRID_SHAPE, *, samples_per_day=1):
     """Return a named field as (time, height, width) without copying unnecessarily.
 
     Parameters
@@ -89,7 +127,7 @@ def load_field(files_path_prefix, name, start_year, end_year, spatial_shape=GRID
     """
     from Coefficients.common import coerce_series
 
-    candidates = field_candidates(files_path_prefix, name, start_year, end_year)
+    candidates = field_candidates(files_path_prefix, name, start_year, end_year, samples_per_day=samples_per_day)
     path = next((candidate for candidate in candidates if candidate.is_file()), None)
     if path is None:
         raise FileNotFoundError("Missing %s (%s-%s); checked %s" %
@@ -125,7 +163,7 @@ def load_spectral_field(files_path_prefix, name, start_year, end_year, spatial_s
         -1, *spatial_shape).reshape((-1, int(np.prod(spatial_shape)))).T
 
 
-def start_label(start_year):
+def start_label(start_year, samples_per_day=1):
     """Return the one-based observation index of January 1 in start_year.
 
     Parameters
@@ -138,7 +176,9 @@ def start_label(start_year):
     int
         One-based index relative to 1979-01-01.
     """
-    return (date(start_year, 1, 1) - BASE_DATE).days + 1
+    if samples_per_day not in (1, 24):
+        raise ValueError("samples_per_day must be 1 or 24")
+    return (date(start_year, 1, 1) - BASE_DATE).days * samples_per_day + 1
 
 
 def dates_from_labels(first_label, count, convention="end"):

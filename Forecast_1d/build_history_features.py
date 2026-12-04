@@ -47,13 +47,16 @@ FEATURE_NAMES = FLUX_NAMES + EXOG_NAMES + STAT_NAMES
 assert len(FEATURE_NAMES) == 20
 
 
-def _daily_dates(raw, label: str) -> np.ndarray:
+def _daily_dates(raw, label: str, samples_per_day=1) -> np.ndarray:
     """Compute daily dates for build history features from ``raw``, ``label``."""
     a = np.asarray(raw)
     if a.dtype.kind != "M" or a.ndim != 1:
         raise ValueError(f"{label}: expected 1-D datetime64 array, got {a.dtype}, shape {a.shape}")
-    a = a.astype("datetime64[D]")
-    if np.isnat(a).any() or (a.size > 1 and not np.all(np.diff(a) == np.timedelta64(1, "D"))):
+    unit = "h" if samples_per_day == 24 else "D"
+    if samples_per_day == 24 and a.dtype != np.dtype("datetime64[h]"):
+        raise ValueError(f"{label}: expected hourly timestamps")
+    a = a.astype(f"datetime64[{unit}]")
+    if np.isnat(a).any() or (a.size > 1 and not np.all(np.diff(a) == np.timedelta64(1, unit))):
         raise ValueError(f"{label}: dates must be complete, consecutive and unique")
     if a.size == 0:
         raise ValueError(f"{label}: empty date array")
@@ -89,7 +92,7 @@ def _center_values(src: np.ndarray, layout: str, pixel_indices: np.ndarray) -> n
     return np.asarray(a, dtype=np.float32)
 
 
-def _manifest_for_array(metadata_root: Path, path: Path, variable: str):
+def _manifest_for_array(metadata_root: Path, path: Path, variable: str, samples_per_day=1):
     """Compute manifest for array for build history features from ``metadata_root``, ``path``, ``variable``."""
     matches = []
     for mdfile in sorted(metadata_root.glob("ERA5_*_metadata.json")):
@@ -106,8 +109,9 @@ def _manifest_for_array(metadata_root: Path, path: Path, variable: str):
         dates_path = metadata_root / f"ERA5_{dates_name}_dates.npy"
         if not dates_path.is_file():
             raise FileNotFoundError(f"Metadata exists but dates file missing: {dates_path}")
-        days = _daily_dates(np.load(dates_path, allow_pickle=False), str(dates_path))
-        if md.get("actual_first_date") != str(days[0]) or md.get("actual_last_date") != str(days[-1]):
+        days = _daily_dates(np.load(dates_path, allow_pickle=False), str(dates_path), samples_per_day)
+        first_key, last_key = ("actual_first_timestamp", "actual_last_timestamp") if samples_per_day == 24 else ("actual_first_date", "actual_last_date")
+        if md.get(first_key) != str(days[0]) or md.get(last_key) != str(days[-1]):
             raise ValueError(f"{mdfile}: first/last dates disagree with {dates_path}")
         for axis_name, expected in (("latitude", "lat_deg"), ("longitude", "lon_deg")):
             axes_path = metadata_root / f"ERA5_{dates_name}_{axis_name}s.npy"
@@ -201,16 +205,17 @@ def _choose_source_paths(directory: Path, prefix: str, variable: str) -> list[Pa
     return chosen
 
 
-def _find_sources(root: Path, variable: str, points: list[dict]):
+def _find_sources(root: Path, variable: str, points: list[dict], *, samples_per_day=1, period_label="1979-2026"):
     """Find sources for the build history features workflow."""
     folder, prefix = VARIABLES[variable]
-    paths = _choose_source_paths(root / "DATA" / folder, prefix, variable)
+    paths = ([root / "DATA" / folder / f"{prefix}_{period_label}_hourly.npy"]
+             if samples_per_day == 24 else _choose_source_paths(root / "DATA" / folder, prefix, variable))
     metadata_root = root / "DATA" / "ERA5_metadata"
     pixel_indices = np.asarray([int(p["grid_y"]) * GRID[1] + int(p["grid_x"]) for p in points])
     sources = []
     for path in paths:
         src, layout, n = _source_layout(path)
-        matching = _manifest_for_array(metadata_root, path, variable)
+        matching = _manifest_for_array(metadata_root, path, variable, samples_per_day)
         if matching is not None:
             days, mdfile, label, entry = matching
             if len(days) != n:
@@ -218,7 +223,7 @@ def _find_sources(root: Path, variable: str, points: list[dict]):
             _check_coordinates(metadata_root, label, points)
             provenance = str(mdfile)
             units = entry.get("units")
-        elif variable in ("sst", "sp"):
+        elif samples_per_day == 1 and variable in ("sst", "sp"):
             days = _legacy_dates(path, n, variable)
             provenance = "legacy filename/start-date assumption (no date sidecar)"
             units = None
@@ -246,7 +251,8 @@ def _combine_sources(sources, target_dates: np.ndarray, variable: str) -> tuple[
     for path, src, layout, days, pixels, meta in sources:
         # All dates are daily and monotonically increasing: an integer shift
         # is enough and never attempts an implicit join by array position.
-        offsets = (days - target_dates[0]).astype("timedelta64[D]").astype(np.int64)
+        unit = "h" if target_dates.dtype == np.dtype("datetime64[h]") else "D"
+        offsets = (days - target_dates[0]).astype(f"timedelta64[{unit}]").astype(np.int64)
         chosen = (offsets >= 0) & (offsets < ntime)
         if not np.any(chosen):
             continue
@@ -269,10 +275,10 @@ def _combine_sources(sources, target_dates: np.ndarray, variable: str) -> tuple[
     return values, covered, [item[-1] for item in sources]
 
 
-def _flux_data(dataset: Path):
+def _flux_data(dataset: Path, samples_per_day=1):
     """Compute flux data for build history features from ``dataset``."""
     centers = np.load(dataset / "centers.npy", mmap_mode="r", allow_pickle=False)
-    dates = _daily_dates(np.load(dataset / "dates.npy", allow_pickle=False), str(dataset / "dates.npy"))
+    dates = _daily_dates(np.load(dataset / "dates.npy", allow_pickle=False), str(dataset / "dates.npy"), samples_per_day)
     if centers.ndim != 3 or centers.shape[0] != len(dates) or centers.shape[2] != 2:
         raise ValueError(f"centers.npy must be [T,P,2], dates [T]; got {centers.shape}")
     payload = json.loads((dataset / "points.json").read_text(encoding="utf-8"))
@@ -296,28 +302,38 @@ def _stats(dataset: Path, n: int, p: int):
 
 
 def build(data_root: Path, dataset: Path | None = None, output: Path | None = None,
-          *, allow_trim: bool = True, overwrite: bool = False, dry_run: bool = False) -> dict:
+          *, allow_trim: bool = True, overwrite: bool = False, dry_run: bool = False,
+          samples_per_day: int = 1, period_label: str = "1979-2026", feature_set: str = "all") -> dict:
     """Create one feature vector per time/point, preserving untouched originals.
 
     Output features.npy [T,P,20], exogenous.npy [T,P,6], targets.npy [T,P,2],
     dates.npy [T], manifest.json. Source ERA5 variables are physical, unscaled.
     """
     root = Path(data_root).expanduser().resolve()
-    ds = Path(dataset).expanduser().resolve() if dataset is not None else default_dataset_dir(root_override=root)
+    if samples_per_day not in (1, 24) or feature_set not in ("flux", "era5", "all"):
+        raise ValueError("Invalid samples_per_day or feature_set")
+    ds = (Path(dataset).expanduser().resolve() if dataset is not None else
+          default_dataset_dir(root_override=root, samples_per_day=samples_per_day, period_label=period_label))
+    if samples_per_day == 24 and not ds.name.endswith("_hourly"):
+        raise ValueError("Hourly dataset directory must end with _hourly")
+    if samples_per_day == 24 and output is not None:
+        raise ValueError("Hourly features must use the hourly dataset features_era5 directory")
     out = Path(output).expanduser().resolve() if output is not None else ds / "features_era5"
     if out == ds:
         raise ValueError("Use a dedicated features output directory, not the original dataset directory")
     if not ds.is_dir():
         raise FileNotFoundError(f"Existing flux dataset not found: {ds}. Run extract_1d_series first")
-    centers, dates, points = _flux_data(ds)
+    centers, dates, points = _flux_data(ds, samples_per_day)
     n, p, _ = centers.shape
-    stats = _stats(ds, n, p)
+    stats = _stats(ds, n, p) if feature_set == "all" else []
+    exog_names = EXOG_NAMES if feature_set != "flux" else ()
+    feature_names = FEATURE_NAMES[:{"flux": 2, "era5": 8, "all": 20}[feature_set]]
     print(f"[flux] {ds}: {n} days, {p} points, {dates[0]}..{dates[-1]}", flush=True)
     all_aux = []
     all_coverage = []
     provenance = {}
-    for variable in EXOG_NAMES:
-        sources = _find_sources(root, variable, points)
+    for variable in exog_names:
+        sources = _find_sources(root, variable, points, samples_per_day=samples_per_day, period_label=period_label)
         values, coverage, files = _combine_sources(sources, dates, variable)
         if not np.any(coverage) or not coverage[0]:
             raise ValueError(f"{variable}: history must start on {dates[0]} to align with flux series")
@@ -329,10 +345,10 @@ def build(data_root: Path, dataset: Path | None = None, output: Path | None = No
         all_aux.append(values)
         all_coverage.append(coverage)
         provenance[variable] = files
-    kept = min(int(np.flatnonzero(coverage)[-1]) + 1 for coverage in all_coverage)
+    kept = min((int(np.flatnonzero(coverage)[-1]) + 1 for coverage in all_coverage), default=n)
     if kept != n:
         missing = {name: str(dates[int(np.flatnonzero(cov)[-1])+1])
-                   for name, cov in zip(EXOG_NAMES, all_coverage) if not np.all(cov)}
+                   for name, cov in zip(exog_names, all_coverage) if not np.all(cov)}
         if not allow_trim:
             raise ValueError(f"Not all variables reach {dates[-1]}; first missing days: {missing}")
         print(f"[trim] From {n} to {kept} days ending {dates[kept-1]}; truncated tails: {missing}", flush=True)
@@ -340,18 +356,20 @@ def build(data_root: Path, dataset: Path | None = None, output: Path | None = No
         raise ValueError(f"Only {kept} common days; insufficient for a 60->14 experiment")
     report = {
         "description": "Causally slice this dated matrix; features are not future forecasts",
-        "shape": [kept, p, len(FEATURE_NAMES)],
+        "shape": [kept, p, len(feature_names)],
+        "samples_per_day": samples_per_day,
+        "period_label": period_label,
         "source_flux_dataset": str(ds),
         "first_date": str(dates[0]), "last_date": str(dates[kept-1]),
         "full_flux_days": n, "aligned_days": kept, "n_points": p,
-        "feature_names": list(FEATURE_NAMES), "exogenous_names": list(EXOG_NAMES),
+        "feature_names": list(feature_names), "exogenous_names": list(exog_names),
         "target_names": list(FLUX_NAMES),
         "features_layout": "[day, point, channel]",
         "targets_layout": "[day, point, sensible/latent]",
         "value_units": {"sensible": "same as original centers.npy", "latent": "same as original centers.npy",
                         "sst": "K", "sp": "Pa", "u10": "m/s", "v10": "m/s", "t2m": "K", "d2m": "K"},
         "source_metadata": provenance,
-        "processing": "Physical daily values; no normalization, imputation, or future data",
+        "processing": "Physical values at selected time resolution; no normalization, imputation, or future data",
         "date_alignment": "ERA5 dates from sidecars; original full SST/Pressure use explicit legacy fallback",
         "flux_spatial_stats": "Existing 3x3,7x7,15x15 ocean patches; no re-extraction",
     }
@@ -360,7 +378,7 @@ def build(data_root: Path, dataset: Path | None = None, output: Path | None = No
         return report
     if out.exists() and not overwrite:
         raise FileExistsError(f"{out} already exists. --overwrite replaces features_era5 only")
-    features = np.empty((kept, p, len(FEATURE_NAMES)), dtype=np.float32)
+    features = np.empty((kept, p, len(feature_names)), dtype=np.float32)
     features[..., :2] = centers[:kept]
     for i, vals in enumerate(all_aux):
         features[..., 2+i] = vals[:kept]
@@ -414,6 +432,9 @@ def main(argv=None):
     parser.add_argument("--dataset-dir", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--strict-full-period", action="store_true", help="Reject missing final ERA5 days instead of trimming tail")
+    parser.add_argument("--samples-per-day", type=int, choices=(1, 24), default=1)
+    parser.add_argument("--period", default="1979-2026")
+    parser.add_argument("--feature-set", choices=("flux", "era5", "all"), default="all")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
@@ -423,7 +444,8 @@ def main(argv=None):
     else:
         root = args.data_root
     return build(root, args.dataset_dir, args.output, allow_trim=not args.strict_full_period,
-                 overwrite=args.overwrite, dry_run=args.dry_run)
+                 overwrite=args.overwrite, dry_run=args.dry_run,
+                 samples_per_day=args.samples_per_day, period_label=args.period, feature_set=args.feature_set)
 
 
 if __name__ == "__main__":

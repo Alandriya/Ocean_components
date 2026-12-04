@@ -13,13 +13,21 @@ import numpy as np
 
 class PointHistoryFeatures:
     """Container for point history features state and associated operations."""
-    def __init__(self, directory):
+    def __init__(self, directory, *, samples_per_day=1):
         """Initialize Point History Features with ``directory``."""
         self.path = Path(directory).expanduser().resolve()
         self.features = np.load(self.path / "features.npy", mmap_mode="r", allow_pickle=False)
         self.targets = np.load(self.path / "targets.npy", mmap_mode="r", allow_pickle=False)
-        self.dates = np.load(self.path / "dates.npy", allow_pickle=False).astype("datetime64[D]")
+        if samples_per_day not in (1, 24):
+            raise ValueError("samples_per_day must be 1 or 24")
+        unit = "h" if samples_per_day == 24 else "D"
+        raw_dates = np.load(self.path / "dates.npy", allow_pickle=False)
+        if samples_per_day == 24 and raw_dates.dtype != np.dtype("datetime64[h]"):
+            raise ValueError("Expected hourly timestamps")
+        self.dates = raw_dates.astype(f"datetime64[{unit}]")
         manifest = json.loads((self.path / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("samples_per_day", 1) != samples_per_day:
+            raise ValueError("Feature manifest resolution mismatch")
         self.feature_names = tuple(manifest["feature_names"])
         self.target_names = tuple(manifest["target_names"])
         points = json.loads((self.path / "points.json").read_text(encoding="utf-8"))["points"]
@@ -32,7 +40,7 @@ class PointHistoryFeatures:
             raise ValueError("features, targets, dates or metadata have incompatible shapes")
         if not np.array_equal(self.features[..., :2], self.targets, equal_nan=True):
             raise ValueError("First two feature channels must equal sensible/latent targets")
-        if len(self.dates) > 1 and not np.all(np.diff(self.dates) == np.timedelta64(1, "D")):
+        if np.isnat(self.dates).any() or (len(self.dates) > 1 and not np.all(np.diff(self.dates) == np.timedelta64(1, unit))):
             raise ValueError("Gaps in feature dates")
         self.n_dates, self.n_points, self.n_features = t, p, f
 

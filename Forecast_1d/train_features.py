@@ -34,7 +34,11 @@ def build_parser():
                    help="Original atlantic15 dataset, for unchanged split dates")
     p.add_argument("--results-dir", type=Path, default=None)
     p.add_argument("--run-id", default=None, help="Defaults to seed<N>; change for alternate hyperparameters")
-    p.add_argument("--in-len", type=int, default=60)
+    p.add_argument("--samples-per-day", type=int, choices=(1, 24), default=1)
+    p.add_argument("--period", default="1979-2026")
+    p.add_argument("--train-stride", type=int, default=1)
+    p.add_argument("--eval-stride", type=int, default=1)
+    p.add_argument("--in-len", type=int, default=60, help="History length in observations")
     p.add_argument("--out-len", type=int, default=14)
     p.add_argument("--val-days", type=int, default=730)
     p.add_argument("--test-days", type=int, default=365)
@@ -68,11 +72,11 @@ def _batched_score(model, x, y, device, size, amp):
     physical_sq_error = np.zeros(2, dtype=np.float64)
     with torch.inference_mode():
         for start in range(0, len(x), size):
-            xb = torch.from_numpy(x[start:start+size]).to(device)
+            xb = torch.as_tensor(x[start:start+size]).to(device)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
                                 enabled=amp and device.type == "cuda"):
                 pred = model(xb).float()
-            yb = torch.from_numpy(y[start:start+size]).to(device)
+            yb = torch.as_tensor(y[start:start+size]).to(device)
             err = pred - yb
             errors += err.square().sum().item()
             n += err.numel()
@@ -90,11 +94,22 @@ def train_one(exp, args, point_id, root):
                         args.climatology_radius)
     split = exp.split
     train_origins, val_origins = split.origins("train"), split.origins("val")
-    x_train, y_train = tr.windows(train_origins, args.in_len, args.out_len)
-    x_val, y_val = tr.windows(val_origins, args.in_len, args.out_len)
-    if (not np.isfinite(x_train).all() or not np.isfinite(y_train).all() or
-            not np.isfinite(x_val).all() or not np.isfinite(y_val).all()):
-        raise ValueError(f"Nonfinite train/validation windows in {point_id}")
+    if exp.samples_per_day == 24:
+        if not len(train_origins) or not len(val_origins):
+            raise ValueError("Empty train/validation origin set")
+        # Overlapping hourly windows are views, not enormous copied arrays.
+        x_views = torch.from_numpy(tr.x_norm).unfold(0, args.in_len, 1).transpose(1, 2)
+        y_views = torch.from_numpy(tr.y_norm).unfold(0, args.out_len, 1).transpose(1, 2)
+        x_train = x_views[train_origins[0]-args.in_len+1:train_origins[-1]-args.in_len+2:split.train_stride]
+        y_train = y_views[train_origins[0]+1:train_origins[-1]+2:split.train_stride]
+        x_val = x_views[val_origins[0]-args.in_len+1:val_origins[-1]-args.in_len+2:split.eval_stride]
+        y_val = y_views[val_origins[0]+1:val_origins[-1]+2:split.eval_stride]
+    else:
+        x_train, y_train = tr.windows(train_origins, args.in_len, args.out_len)
+        x_val, y_val = tr.windows(val_origins, args.in_len, args.out_len)
+        if (not np.isfinite(x_train).all() or not np.isfinite(y_train).all() or
+                not np.isfinite(x_val).all() or not np.isfinite(y_val).all()):
+            raise ValueError(f"Nonfinite train/validation windows in {point_id}")
     set_seed(args.seed + point_idx)
     device = torch_device(args.device)
     config = default_config(args.model, hidden_size=args.hidden_size, dropout=args.dropout)
@@ -106,7 +121,7 @@ def train_one(exp, args, point_id, root):
         optimizer, mode="min", patience=args.lr_patience,
         factor=args.lr_factor, min_lr=args.min_lr)
         if args.scheduler == "plateau" else None)
-    loader = DataLoader(TensorDataset(torch.from_numpy(x_train), torch.from_numpy(y_train)),
+    loader = DataLoader(TensorDataset(torch.as_tensor(x_train), torch.as_tensor(y_train)),
                         batch_size=args.batch_size, shuffle=True, num_workers=0)
     dest = root / args.model / point_id
     dest.mkdir(parents=True, exist_ok=True)
@@ -125,6 +140,8 @@ def train_one(exp, args, point_id, root):
         "feature_names": list(tr.feature_names),
         "n_input_channels": int(x_train.shape[2]), "input_length": args.in_len,
         "horizon": args.out_len, "train_end": split.train_end,
+        "samples_per_day": exp.samples_per_day, "train_stride": split.train_stride,
+        "eval_stride": split.eval_stride,
         "val_start": split.val_start, "val_end": split.val_end,
         "test_start": split.test_start, "test_end": split.test_end,
         "train_last_date": str(exp.features.dates[split.train_end-1]),
@@ -206,10 +223,15 @@ def run(args):
     exp = FeatureExperiment(features_directory=args.features_dir,
                             flux_directory=args.dataset_dir,
                             in_len=args.in_len, out_len=args.out_len,
-                            val_days=args.val_days, test_days=args.test_days)
+                            val_days=args.val_days, test_days=args.test_days,
+                            samples_per_day=getattr(args, "samples_per_day", 1),
+                            period_label=getattr(args, "period", "1979-2026"),
+                            train_stride=getattr(args, "train_stride", 1),
+                            eval_stride=getattr(args, "eval_stride", 1))
     run_id = args.run_id or f"seed{args.seed}"
     root = base_folder(results_override=args.results_dir, target_mode=args.target_mode,
-                       feature_set=args.feature_set, run_id=run_id, out_len=args.out_len)
+                       feature_set=args.feature_set, run_id=run_id, out_len=args.out_len,
+                       samples_per_day=exp.samples_per_day, period_label=getattr(args, "period", "1979-2026"))
     points = select_points(exp.point_ids, args.points)
     print(f"[setup] features={exp.features.path} shape={exp.features.features.shape}"
           f" dates={exp.features.dates[0]}..{exp.features.dates[-1]}", flush=True)

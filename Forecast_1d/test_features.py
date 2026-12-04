@@ -33,7 +33,11 @@ def build_parser():
     p.add_argument("--results-dir", type=Path, default=None)
     p.add_argument("--run-id", default=None)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--in-len", type=int, default=60)
+    p.add_argument("--samples-per-day", type=int, choices=(1, 24), default=1)
+    p.add_argument("--period", default="1979-2026")
+    p.add_argument("--train-stride", type=int, default=1)
+    p.add_argument("--eval-stride", type=int, default=1)
+    p.add_argument("--in-len", type=int, default=60, help="History length in observations")
     p.add_argument("--out-len", type=int, default=14)
     p.add_argument("--val-days", type=int, default=730)
     p.add_argument("--test-days", type=int, default=365)
@@ -69,15 +73,17 @@ def _load_forecast(exp, args, point_id, origins, model_folder, device):
         "feature_names": list(exp.selected_names(args.feature_set)),
         "n_input_channels": len(exp.selected_names(args.feature_set)),
     }
+    if exp.samples_per_day == 24:
+        expected.update(samples_per_day=24, train_stride=exp.split.train_stride,
+                        eval_stride=exp.split.eval_stride)
     for key, value in expected.items():
         if meta.get(key) != value:
             raise ValueError(f"Checkpoint mismatch {folder}: {key}={meta.get(key)!r}, expected {value!r}")
     tr = PointTransform(exp, point_idx, args.feature_set,
                         args.target_mode, args.climatology_radius)
     tr.validate_metadata(meta["transform"])
-    x, _ = tr.windows(origins, args.in_len, args.out_len)
     model = build_model(args.model, args.in_len, args.out_len,
-                        meta["model_config"], input_channels=x.shape[2]).to(device)
+                        meta["model_config"], input_channels=len(tr.feature_names)).to(device)
     try:
         checkpoint = torch.load(path, map_location=device, weights_only=True)
     except TypeError:
@@ -86,8 +92,9 @@ def _load_forecast(exp, args, point_id, origins, model_folder, device):
     model.eval()
     pieces = []
     with torch.inference_mode():
-        for begin in range(0, len(x), args.batch_size):
-            batch = torch.from_numpy(x[begin:begin+args.batch_size]).to(device)
+        for begin in range(0, len(origins), args.batch_size):
+            x, _ = tr.windows(origins[begin:begin+args.batch_size], args.in_len, args.out_len)
+            batch = torch.from_numpy(x).to(device)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
                                 enabled=args.amp and device.type == "cuda"):
                 y = model(batch)
@@ -132,7 +139,11 @@ def run(args):
     exp = FeatureExperiment(features_directory=args.features_dir,
                             flux_directory=args.dataset_dir,
                             in_len=args.in_len, out_len=args.out_len,
-                            val_days=args.val_days, test_days=args.test_days)
+                            val_days=args.val_days, test_days=args.test_days,
+                            samples_per_day=getattr(args, "samples_per_day", 1),
+                            period_label=getattr(args, "period", "1979-2026"),
+                            train_stride=getattr(args, "train_stride", 1),
+                            eval_stride=getattr(args, "eval_stride", 1))
     ids = select_points(exp.point_ids, args.points)
     point_indices = np.asarray([exp.point_ids.index(p) for p in ids])
     origins = exp.split.origins(args.split)
@@ -140,7 +151,8 @@ def run(args):
         raise ValueError("Empty forecast-origin set")
     root = base_folder(results_override=args.results_dir, target_mode=args.target_mode,
                        feature_set=args.feature_set, run_id=args.run_id or f"seed{args.seed}",
-                       out_len=args.out_len)
+                       out_len=args.out_len, samples_per_day=exp.samples_per_day,
+                       period_label=getattr(args, "period", "1979-2026"))
     model_folder = root / args.model
     dest = root / "evaluations" / args.model / args.split / "_".join(ids)
     if (dest / "metrics.json").exists() and not args.overwrite:
@@ -181,6 +193,9 @@ def run(args):
         "points": list(ids), "n_origins": int(len(origins)),
         "n_features": len(exp.selected_names(args.feature_set)),
         "input_length": args.in_len, "horizon": args.out_len,
+        "samples_per_day": exp.samples_per_day,
+        "lead_unit": "hour" if exp.samples_per_day == 24 else "day",
+        "eval_stride": exp.split.eval_stride,
         "first_forecast_date": str(exp.features.dates[origins[0]+1]),
         "last_forecast_date": str(exp.features.dates[origins[-1]+args.out_len]),
         "feature_dataset_fingerprint": exp.hash,

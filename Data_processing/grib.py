@@ -31,7 +31,9 @@ VARIABLES = {
     "2d": ("Atmosphere", "d2m"),
 }
 DEFAULT_VARIABLES = ("avg_ishf", "avg_slhtf", "sst", "sp")
-ALIASES = {"u10": "10u", "v10": "10v", "t2m": "2t", "d2m": "2d"}
+ALIASES = {"u10": "10u", "v10": "10v", "t2m": "2t", "d2m": "2d",
+           "sensible": "avg_ishf", "latent": "avg_slhtf",
+           "sshf": "avg_ishf", "slhf": "avg_slhtf"}
 VARIABLE_ALIASES = ALIASES
 HEIGHT_LEVELS = {"10u": 10, "10v": 10, "2t": 2, "2d": 2}
 FLUX_VARIABLES = frozenset(("avg_ishf", "avg_slhtf"))
@@ -171,7 +173,7 @@ def _grid_spec(codes, message):
     return grid
 
 
-def _inspect(sources, variables, hours, first_date, last_date, *, skip_incomplete_last_day=True, duplicate_keys=None):
+def _inspect(sources, variables, hours, first_date, last_date, *, skip_incomplete_last_day=True, duplicate_keys=None, samples_per_day=1):
     """Inspect GRIB metadata before allocating output arrays."""
     codes = _eccodes()
     by_variable = {name: {} for name in variables}
@@ -199,6 +201,21 @@ def _inspect(sources, variables, hours, first_date, last_date, *, skip_incomplet
         if name in specifications and spec != specifications[name]:
             raise ValueError(f"Inconsistent grid, unit, or step type for {name} in {source}")
         specifications[name] = spec
+        if samples_per_day == 24 and name in FLUX_VARIABLES:
+            # ERA5 hourly flux is a one-hour interval, not a cumulative forecast.
+            start = _get(codes, message, "startStep")
+            end = _get(codes, message, "endStep")
+            step_unit = str(_get(codes, message, "stepUnits", ""))
+            seconds = {"1": 3600, "h": 3600, "0": 60, "m": 60,
+                       "13": 1, "s": 1}.get(step_unit)
+            if (start is None or end is None or seconds is None or
+                    not np.isclose((float(end) - float(start)) * seconds, 3600)):
+                raise ValueError(f"{name} {ts}: expected one-hour flux interval; "
+                                 f"startStep={start}, endStep={end}, stepUnits={step_unit}")
+            unit, step_type = spec[1], spec[2].lower()
+            if not (("J" in unit and step_type in ("accum", "accumulation")) or
+                    ("W" in unit and step_type in ("avg", "average", "mean"))):
+                raise ValueError(f"{name} {ts}: unsupported flux units/stepType {unit}/{step_type}")
         registered = by_variable[name].setdefault(day, set())
 
 
@@ -347,6 +364,7 @@ def convert_era5_grib(
     grib_files: Iterable[str | Path], output_root: str | Path, *,
     variables: Iterable[str] | None = None, variable: str | None = None,
     period_label: str = "2019-2027", hours: Iterable[int] = (0, 6, 12, 18),
+    samples_per_day: int = 1,
     start_date: str | None = None, end_date: str | None = None,
     spatial_stride: int | str = "auto", mask=None, flux_units: str = "native",
     output_dtype: str = "float32", sum_dtype: str = "float64",
@@ -370,9 +388,12 @@ def convert_era5_grib(
         names = tuple(dict.fromkeys(_canonical_name(name) for name in variables))
     if not names or any(name not in VARIABLES for name in names):
         raise ValueError(f"Unknown variable. Expected {tuple(VARIABLES)} or {tuple(ALIASES)}")
-    desired_hours = tuple(sorted(set(int(h) for h in hours)))
-    if len(desired_hours) != 4 or any(not 0 <= h < 24 for h in desired_hours):
-        raise ValueError("Exactly four distinct UTC observation hours are required")
+    if samples_per_day not in (1, 24):
+        raise ValueError("samples_per_day must be 1 (grouped) or 24 (hourly)")
+    desired_hours = tuple(range(24)) if samples_per_day == 24 else tuple(sorted(set(int(h) for h in hours)))
+    if samples_per_day == 1 and (len(desired_hours) != 4 or any(not 0 <= h < 24 for h in desired_hours)):
+        raise ValueError("Exactly four distinct UTC observation hours are required in grouped mode")
+    suffix = "hourly" if samples_per_day == 24 else "grouped"
     if flux_units not in ("native", "W_m-2"):
         raise ValueError("flux_units must be 'native' or 'W_m-2'")
     if output_dtype not in ("float32", "float64") or sum_dtype not in ("float32", "float64"):
@@ -391,20 +412,26 @@ def convert_era5_grib(
     days, specs, skipped_last = _inspect(
         sources, names, desired_hours, left, right,
         skip_incomplete_last_day=skip_incomplete_last_day,
-        duplicate_keys=duplicate_keys,
+        duplicate_keys=duplicate_keys, samples_per_day=samples_per_day,
     )
+    if samples_per_day == 24:
+        if left is not None and days[0] != left or right is not None and days[-1] != right:
+            raise ValueError("Requested hourly date coverage is incomplete")
     if duplicate_keys:
         print(f"ERA5 preflight: {len(duplicate_keys):,} duplicated variable/timestamp keys; "
               "comparing field values during decoding...", flush=True)
     n_days = len(days)
     day_index = {day: i for i, day in enumerate(days)}
+    n_samples = n_days * samples_per_day
     paths = {
-        name: root / "DATA" / VARIABLES[name][0] / f"{VARIABLES[name][1]}_{period_label}_grouped.npy"
+        name: root / "DATA" / VARIABLES[name][0] / f"{VARIABLES[name][1]}_{period_label}_{suffix}.npy"
         for name in names
     }
     derive_flux = derive_flux and FLUX_VARIABLES.issubset(names)
-    flux_path = root / "DATA" / "Fluxes" / f"Flux_{period_label}_grouped.npy"
+    flux_path = root / "DATA" / "Fluxes" / f"Flux_{period_label}_{suffix}.npy"
     sidecar_label = f"{period_label}_{names[0]}" if len(names) == 1 else period_label
+    if samples_per_day == 24:
+        sidecar_label = f"{period_label}_{'_'.join(sorted(names))}_hourly"
     metadata_dir = root / "DATA" / "ERA5_metadata"
     metadata_path = metadata_dir / f"ERA5_{sidecar_label}_metadata.json"
     dates_path = metadata_dir / f"ERA5_{sidecar_label}_dates.npy"
@@ -419,10 +446,10 @@ def convert_era5_grib(
             raise FileExistsError("Outputs already exist; use overwrite=True: " + ", ".join(existing))
     root.mkdir(parents=True, exist_ok=True)
     codes = _eccodes()
-    with tempfile.TemporaryDirectory(prefix=".era5_daily_", dir=root) as work:
+    with tempfile.TemporaryDirectory(prefix=f".era5_{suffix}_", dir=root) as work:
         working = Path(work)
         accumulators = {}
-        counts = {name: np.zeros(n_days, dtype=np.uint8) for name in names}
+        counts = {name: np.zeros(n_samples, dtype=np.uint8) for name in names}
         grid_shape = None
         stride = None
         original_shape = None
@@ -430,7 +457,7 @@ def convert_era5_grib(
         duplicate_hashes = {}
         skipped_duplicates = 0
         decoded = 0
-        print("ERA5: decoding selected GRIB fields to disk-backed daily sums...", flush=True)
+        print(f"ERA5: decoding {suffix} GRIB fields to disk-backed arrays...", flush=True)
         for source, index, message in _iter_messages(codes, sources, headers_only=False):
             name = _canonical_name(_get(codes, message, "shortName", ""))
             if name not in paths:
@@ -446,10 +473,18 @@ def convert_era5_grib(
                 grid_shape = latitude.shape
                 ocean_mask = _mask_array(mask, root, grid_shape)
                 count_pixels = int(np.prod(grid_shape))
+                if samples_per_day == 24:
+                    import shutil
+                    needed = n_samples * count_pixels * np.dtype(output_dtype).itemsize * (len(names) + int(derive_flux))
+                    # Hourly staging arrays are already in the final layout.
+                    if shutil.disk_usage(root).free < needed:
+                        raise OSError(f"Need {needed / 2**30:.2f} GiB free for hourly arrays")
                 for key in names:
                     accumulators[key] = np.lib.format.open_memmap(
-                        working / f"{key}_sum.npy", mode="w+", dtype=sum_dtype,
-                        shape=(n_days, count_pixels),
+                        working / f"{key}_sum.npy", mode="w+",
+                        dtype=output_dtype if samples_per_day == 24 else sum_dtype,
+                        shape=(count_pixels, n_samples) if samples_per_day == 24 else (n_days, count_pixels),
+                        fortran_order=samples_per_day == 24,
                     )
             elif _grid_spec(codes, message) != specs[name][0]:
                 raise ValueError(f"Grid changed while decoding {name}, {source.name} message {index}")
@@ -479,7 +514,14 @@ def convert_era5_grib(
                     )
             field = flat.reshape(original_shape)[::stride, ::stride].reshape(-1)
             i = day_index[day]
-            if counts[name][i] == 0:
+            if samples_per_day == 24:
+                i = i * 24 + ts.hour
+                factor = 3600.0 if (name in FLUX_VARIABLES and flux_units == "W_m-2" and "J" in specs[name][1]) else 1.0
+                values = field / factor
+                if ocean_mask is not None:
+                    values = np.where(ocean_mask, values, np.nan)
+                accumulators[name][:, i] = values
+            elif counts[name][i] == 0:
                 accumulators[name][i] = field
             else:
                 accumulators[name][i] += field
@@ -493,29 +535,42 @@ def convert_era5_grib(
         if grid_shape is None:
             raise ValueError("No matching GRIB values decoded")
         for name in names:
-            if not np.all(counts[name] == len(desired_hours)):
+            if not np.all(counts[name] == (1 if samples_per_day == 24 else len(desired_hours))):
                 raise RuntimeError(f"Header/data scan mismatch for {name}: {counts[name]}")
             unit = specs[name][1]
             step_type = specs[name][2]
-            if name in FLUX_VARIABLES and flux_units == "W_m-2":
+            if name in FLUX_VARIABLES and flux_units == "W_m-2" and samples_per_day == 1:
                 if "J" not in unit or step_type not in ("accum", "accumulation"):
                     raise ValueError(f"Cannot convert flux {name} units={unit}, stepType={step_type}")
             accumulators[name].flush()
             factor = 3600.0 if name in FLUX_VARIABLES and flux_units == "W_m-2" else 1.0
             print(f"ERA5: writing {paths[name].name}", flush=True)
-            _write_space_time(
-                accumulators[name], paths[name], days=len(desired_hours),
-                mask=ocean_mask, factor=factor, dtype=output_dtype,
-                overwrite=overwrite, block_pixels=block_pixels,
-            )
-            del accumulators[name]
+            if samples_per_day == 24:
+                # Close Windows memmap handles before the atomic rename.
+                accumulators[name]._mmap.close()
+                del accumulators[name]
+                paths[name].parent.mkdir(parents=True, exist_ok=True)
+                if paths[name].exists() and not overwrite:
+                    raise FileExistsError(paths[name])
+                os.replace(working / f"{name}_sum.npy", paths[name])
+            else:
+                _write_space_time(
+                    accumulators[name], paths[name], days=len(desired_hours),
+                    mask=ocean_mask, factor=factor, dtype=output_dtype,
+                    overwrite=overwrite, block_pixels=block_pixels,
+                )
+                del accumulators[name]
         if derive_flux:
             _make_flux_sum(
                 paths["avg_ishf"], paths["avg_slhtf"], flux_path,
                 overwrite=overwrite, dtype=output_dtype, block_pixels=block_pixels,
             )
         metadata_dir.mkdir(parents=True, exist_ok=True)
-        np.save(dates_path, np.asarray([str(d) for d in days], dtype="datetime64[D]"))
+        timestamps = np.asarray([str(d) for d in days], dtype="datetime64[D]")
+        if samples_per_day == 24:
+            timestamps = (timestamps.astype("datetime64[h]")[:, None] +
+                          np.arange(24).astype("timedelta64[h]")).reshape(-1)
+        np.save(dates_path, timestamps)
         np.save(lats_path, latitude)
         np.save(lons_path, longitude)
         report = {
@@ -525,6 +580,10 @@ def convert_era5_grib(
             "days": n_days,
             "skipped_incomplete_last_day": skipped_last,
             "samples_per_day": len(desired_hours),
+            "output_samples_per_day": samples_per_day,
+            "n_observations": n_samples,
+            "actual_first_timestamp": str(timestamps[0]),
+            "actual_last_timestamp": str(timestamps[-1]),
             "utc_hours": list(desired_hours),
             "grid_shape": list(grid_shape),
             "spatial_stride": stride,
@@ -532,13 +591,14 @@ def convert_era5_grib(
             "flattening": "GRIB grid row-major after optional spatial_stride",
             "dtype": output_dtype,
             "flux_units": (
-                "W m-2" if flux_units == "W_m-2" else "native GRIB J m-2"
+                "W m-2" if flux_units == "W_m-2" else ("native GRIB" if samples_per_day == 24 else "native GRIB J m-2")
             ) if FLUX_VARIABLES.intersection(names) else None,
             "timestamp_policy": "UTC validity date",
             "variables": {
                 name: {
                     "path": str(paths[name]), "units": specs[name][1],
                     "step_type": specs[name][2], "level_m": HEIGHT_LEVELS.get(name),
+                    "output_units": ("W m-2" if name in FLUX_VARIABLES and flux_units == "W_m-2" else specs[name][1]),
                 } for name in names
             },
             "flux_sum": str(flux_path) if derive_flux else None,
@@ -549,7 +609,7 @@ def convert_era5_grib(
             "metadata_file": str(metadata_path),
         }
         metadata_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"ERA5 finished: {n_days:,} days, grid={grid_shape}", flush=True)
+        print(f"ERA5 finished: {n_samples:,} observations ({n_days:,} days), grid={grid_shape}", flush=True)
         return report
 
 
@@ -619,6 +679,7 @@ def main():
     parser.add_argument("--start-date")
     parser.add_argument("--end-date")
     parser.add_argument("--hours", nargs=4, type=int, default=(0, 6, 12, 18))
+    parser.add_argument("--samples-per-day", type=int, choices=(1, 24), default=1)
     parser.add_argument("--spatial-stride", default="auto")
     parser.add_argument("--mask", type=Path)
     parser.add_argument("--flux-units", choices=("native", "W_m-2"), default="native")
@@ -630,7 +691,7 @@ def main():
     step = args.spatial_stride if args.spatial_stride == "auto" else int(args.spatial_stride)
     result = convert_era5_grib(
         args.grib, args.root, variable=args.variable, variables=args.variables,
-        period_label=args.period, hours=args.hours, start_date=args.start_date,
+        period_label=args.period, hours=args.hours, samples_per_day=args.samples_per_day, start_date=args.start_date,
         end_date=args.end_date, spatial_stride=step, mask=args.mask,
         flux_units=args.flux_units, output_dtype=args.dtype,
         overwrite=args.overwrite, derive_flux=not args.no_derived_flux,

@@ -55,6 +55,8 @@ class TimeSplits:
     test_end: int
     in_len: int
     out_len: int
+    train_stride: int = 1
+    eval_stride: int = 1
 
     def origins(self, split: str) -> np.ndarray:
         """Return eligible forecast origins within the selected split."""
@@ -67,16 +69,23 @@ class TimeSplits:
         else:
             raise ValueError(f"Unknown split {split!r}")
         # Forecast dates origin+1..origin+out_len must all lie in split.
-        return np.arange(first, last - self.out_len, dtype=np.int64)
+        stride = self.train_stride if split == "train" else self.eval_stride
+        return np.arange(first, last - self.out_len, stride, dtype=np.int64)
 
 
 class FeatureExperiment:
     """Ensure original flux and ERA5 augmented values share the same daily index."""
     def __init__(self, *, features_directory=None, flux_directory=None,
-                 in_len=60, out_len=DEFAULT_HORIZON, val_days=730, test_days=365):
+                 in_len=60, out_len=DEFAULT_HORIZON, val_days=730, test_days=365,
+                 samples_per_day=1, period_label="1979-2026", train_stride=1, eval_stride=1):
         """Initialize Feature Experiment with ``features_directory``, ``flux_directory``, ``in_len``, ``out_len``, ``val_days``, ``test_days``."""
-        self.flux = PointDataset(dataset_dir(flux_directory))
-        self.features = PointHistoryFeatures(features_dir(features_directory, flux_directory))
+        if samples_per_day not in (1, 24) or min(train_stride, eval_stride) < 1:
+            raise ValueError("Invalid resolution or origin stride")
+        self.samples_per_day = samples_per_day
+        self.flux = PointDataset(dataset_dir(flux_directory, samples_per_day=samples_per_day, period_label=period_label),
+                                 samples_per_day=samples_per_day)
+        self.features = PointHistoryFeatures(features_dir(features_directory, self.flux.path),
+                                             samples_per_day=samples_per_day)
         f, b = self.features, self.flux
         if f.n_points != b.n_points or f.point_ids != b.point_ids:
             raise ValueError("Feature point IDs/order differ from original flux dataset")
@@ -91,14 +100,15 @@ class FeatureExperiment:
         if not np.array_equal(f.targets, b.values[:f.n_dates], equal_nan=True):
             raise ValueError("ERA5 targets differ from original flux centers. Refuse to train on shifted data")
         expected_prefix = ("sensible", "latent", "sst", "sp", "u10", "v10", "t2m", "d2m")
-        if f.feature_names[:len(expected_prefix)] != expected_prefix or f.n_features != 20:
-            raise ValueError("Expected 20 channels starting with sensible/latent/sst/sp/u10/v10/t2m/d2m")
+        if f.n_features not in (2, 8, 20) or f.feature_names[:min(f.n_features, 8)] != expected_prefix[:min(f.n_features, 8)]:
+            raise ValueError("Expected 2, 8 or 20 ordered feature channels")
         s = b.get_splits(val_days=val_days, test_days=test_days,
                          in_len=in_len, out_len=out_len)
         if f.n_dates < s.val_end:
             raise ValueError("ERA5 history ends before the original validation period")
         self.split = TimeSplits(s.train_end, s.val_start, s.val_end,
-                                s.test_start, min(s.test_end, f.n_dates), in_len, out_len)
+                                s.test_start, min(s.test_end, f.n_dates), in_len, out_len,
+                                train_stride, eval_stride)
         if len(self.split.origins("test")) == 0:
             raise ValueError("ERA5 history is too short for any full test forecast")
         self.hash = checksum_features(f.path)
@@ -110,6 +120,8 @@ class FeatureExperiment:
         if feature_set not in FEATURE_SETS:
             raise ValueError(f"Unknown feature set: {feature_set}")
         n = {"flux": 2, "era5": 8, "all": 20}[feature_set]
+        if n > self.features.n_features:
+            raise ValueError(f"{feature_set} requires {n} channels, dataset has {self.features.n_features}")
         return tuple(self.features.feature_names[:n])
 
     def selected_indices(self, feature_set: str):
@@ -117,13 +129,18 @@ class FeatureExperiment:
         return np.arange(len(self.selected_names(feature_set)), dtype=np.int64)
 
 
-def base_folder(*, results_override, target_mode, feature_set, run_id, out_len):
+def base_folder(*, results_override, target_mode, feature_set, run_id, out_len,
+                samples_per_day=1, period_label="1979-2026"):
     """Compute base folder for feature experiment from ``results_override``, ``target_mode``, ``feature_set``, ``run_id``, ``out_len``."""
     if any(ch in run_id for ch in ("/", "\\", "..")) or not run_id.strip():
         raise ValueError("run-id must be a simple nonempty directory name")
     if target_mode not in TARGET_MODES or feature_set not in FEATURE_SETS:
         raise ValueError("Invalid target-mode or feature-set")
     root = results_dir(results_override)
+    if samples_per_day == 24:
+        if len(period_label) != 9 or period_label[4] != "-" or not period_label.replace("-", "").isdigit():
+            raise ValueError("period_label must be YYYY-YYYY")
+        root = root / "hourly" / period_label
     return root / f"h{out_len}" / target_mode / "multivar" / feature_set / run_id
 
 

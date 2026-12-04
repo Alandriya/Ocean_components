@@ -126,6 +126,7 @@ def run_decade_coefficients(
     correlation_window: int = 14,
     mean_width: int = 7,
     resume: bool = True,
+    samples_per_day: int = 1,
 ) -> None:
     """Run aligned estimators and resume at the first unfinished transition.
 
@@ -158,7 +159,12 @@ def run_decade_coefficients(
         raise ValueError('The mask contains no water cells (mask=1)')
 
     prefix = Path(files_path_prefix)
-    base = Path('Coefficients') / f'aligned_{start_year}-{end_year}'
+    if samples_per_day not in (1, 24):
+        raise ValueError('samples_per_day must be 1 or 24')
+    if samples_per_day == 24 and (not np.isclose(dt, 1 / 24) or compute_cf):
+        raise ValueError('Hourly coefficients require dt=1/24 days; CF is not adapted')
+    suffix = '_hourly' if samples_per_day == 24 else ''
+    base = Path('Coefficients') / f'aligned_{start_year}-{end_year}{suffix}'
     print(f'Input: {x0.shape}; water cells: {int(water.sum())}/{water.size}', flush=True)
     print(f'Period: {start_year}-{end_year}; transitions: {x0.shape[0]-1}; '
           f'GMM components: {n_components}', flush=True)

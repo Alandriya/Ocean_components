@@ -23,15 +23,18 @@ METHOD_FOLDERS = {
 }
 
 
-def period_dir(root, start_year: int, end_year: int) -> Path:
+def period_dir(root, start_year: int, end_year: int, *, samples_per_day=1) -> Path:
     """Get a period folder without 'aligned_' and migrate a legacy folder.
 
     The old directory is renamed, never copied. If old and new both exist,
     refuse to merge them automatically, since they may contain different runs.
     """
     base = Path(root) / "Coefficients"
-    modern = base / f"{start_year}-{end_year}"
-    old = base / f"aligned_{start_year}-{end_year}"
+    if samples_per_day not in (1, 24):
+        raise ValueError("samples_per_day must be 1 or 24")
+    suffix = "_hourly" if samples_per_day == 24 else ""
+    modern = base / f"{start_year}-{end_year}{suffix}"
+    old = base / f"aligned_{start_year}-{end_year}{suffix}"
     if old.exists():
         if modern.exists():
             raise FileExistsError(
@@ -304,6 +307,7 @@ def collect_period_coefficients(
     overwrite: bool = False,
     show_progress: bool = True,
     delete_daily: bool = False,
+    samples_per_day: int = 1,
 ) -> dict[str, dict[str, Path]]:
     """Collect all requested NP/SP outputs, then optionally delete daily maps.
 
@@ -316,7 +320,7 @@ def collect_period_coefficients(
         raise ValueError("At least one of run_1d and run_2d must be enabled")
     if len(names) != 2 or names[0] == names[1]:
         raise ValueError("Two distinct variable names are required")
-    root = period_dir(files_path_prefix, start_year, end_year)
+    root = period_dir(files_path_prefix, start_year, end_year, samples_per_day=samples_per_day)
     targets = []
     if run_1d:
         for variable in names:
