@@ -145,7 +145,7 @@ def _iter_messages(codes, sources, *, headers_only, spans=None):
     for source in sources:
         if spans is not None and source not in spans:
             continue
-        with source.open("rb") as reader:
+        with source.open("rb", buffering=0) as reader:
             # Contiguous message runs prevent rescanning other years when a
             # file contains decades of one variable followed by another.
             ranges = [(0, 1, None)] if spans is None else spans[source]
