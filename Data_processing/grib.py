@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import tempfile
+from contextlib import ExitStack
 from datetime import date, datetime
 from pathlib import Path
 from typing import Iterable
@@ -139,20 +140,43 @@ def _open_inputs(paths):
     return found
 
 
-def _iter_messages(codes, sources, *, headers_only):
-    """Iterate over GRIB messages without retaining the full input in memory."""
+def _iter_messages(codes, sources, *, headers_only, spans=None):
+    """Iterate without retaining GRIB fields; optionally seek to selected spans."""
     for source in sources:
+        if spans is not None and source not in spans:
+            continue
         with source.open("rb") as reader:
-            number = 0
-            while True:
-                message = codes.codes_grib_new_from_file(reader, headers_only=headers_only)
-                if message is None:
-                    break
-                number += 1
-                try:
-                    yield source, number, message
-                finally:
-                    codes.codes_release(message)
+            # Contiguous message runs prevent rescanning other years when a
+            # file contains decades of one variable followed by another.
+            ranges = [(0, 1, None)] if spans is None else spans[source]
+            if spans is not None:
+                previous = -1
+                for offset, first, final in ranges:
+                    if offset is None or offset <= previous or (first > 1 and offset == 0):
+                        break
+                    reader.seek(offset)
+                    if reader.read(4) != b"GRIB":
+                        break
+                    previous = offset
+                else:
+                    previous = None  # all run offsets usable
+                if previous is not None:
+                    print(f"ERA5: no usable GRIB offset for {source.name}; scanning file", flush=True)
+                    ranges = [(0, 1, None)]
+            for offset, first, last in ranges:
+                reader.seek(offset)
+                number = first - 1
+                while last is None or number < last:
+                    message = codes.codes_grib_new_from_file(reader, headers_only=headers_only)
+                    if message is None:
+                        if last is not None:
+                            raise ValueError(f"GRIB ended before indexed message {last}: {source}")
+                        break
+                    number += 1
+                    try:
+                        yield source, number, message
+                    finally:
+                        codes.codes_release(message)
 
 
 def _grid_spec(codes, message):
@@ -173,7 +197,7 @@ def _grid_spec(codes, message):
     return grid
 
 
-def _inspect(sources, variables, hours, first_date, last_date, *, skip_incomplete_last_day=True, duplicate_keys=None, samples_per_day=1):
+def _inspect(sources, variables, hours, first_date, last_date, *, skip_incomplete_last_day=True, duplicate_keys=None, samples_per_day=1, year_spans=None):
     """Inspect GRIB metadata before allocating output arrays."""
     codes = _eccodes()
     by_variable = {name: {} for name in variables}
@@ -216,6 +240,17 @@ def _inspect(sources, variables, hours, first_date, last_date, *, skip_incomplet
             if not (("J" in unit and step_type in ("accum", "accumulation")) or
                     ("W" in unit and step_type in ("avg", "average", "mean"))):
                 raise ValueError(f"{name} {ts}: unsupported flux units/stepType {unit}/{step_type}")
+        if year_spans is not None:
+            spans = year_spans.setdefault(day.year, {}).setdefault(source, [])
+            if spans and spans[-1][2] == index - 1:
+                offset, first, _ = spans[-1]
+                spans[-1] = (offset, first, index)
+            else:
+                try:
+                    offset = int(codes.codes_get_message_offset(message))
+                except Exception:
+                    offset = None
+                spans.append((offset, index, index))
         registered = by_variable[name].setdefault(day, set())
 
 
@@ -338,7 +373,7 @@ def _write_space_time(sums, output_path, *, days, mask, factor, dtype, overwrite
             tmp.unlink()
 
 
-def _make_flux_sum(sensible_path, latent_path, flux_path, *, overwrite, dtype, block_pixels=256):
+def _make_flux_sum(sensible_path, latent_path, flux_path, *, overwrite, dtype, block_pixels=256, time_order=False):
     """Combine sensible and latent heat fluxes into total flux."""
     sensible = np.load(sensible_path, mmap_mode="r", allow_pickle=False)
     latent = np.load(latent_path, mmap_mode="r", allow_pickle=False)
@@ -347,15 +382,30 @@ def _make_flux_sum(sensible_path, latent_path, flux_path, *, overwrite, dtype, b
     if flux_path.exists() and not overwrite:
         raise FileExistsError(flux_path)
     tmp = _atomic_memmap_path(flux_path)
+    dst = None
     try:
-        dst = np.lib.format.open_memmap(tmp, mode="w+", dtype=dtype, shape=sensible.shape)
-        for start in range(0, sensible.shape[0], block_pixels):
-            stop = min(sensible.shape[0], start + block_pixels)
-            dst[start:stop] = sensible[start:stop] + latent[start:stop]
+        dst = np.lib.format.open_memmap(tmp, mode="w+", dtype=dtype, shape=sensible.shape,
+                                        fortran_order=time_order)
+        if time_order:
+            # Hourly inputs are Fortran-order: contiguous complete maps.
+            # Keep each write small and flush it before moving forward.
+            block_hours = min(block_pixels, 64)
+            for start in range(0, sensible.shape[1], block_hours):
+                stop = min(start + block_hours, sensible.shape[1])
+                np.add(sensible[:, start:stop], latent[:, start:stop], out=dst[:, start:stop])
+                dst.flush()
+        else:
+            for start in range(0, sensible.shape[0], block_pixels):
+                stop = min(sensible.shape[0], start + block_pixels)
+                dst[start:stop] = sensible[start:stop] + latent[start:stop]
         dst.flush()
-        del dst
+        dst._mmap.close()
         os.replace(tmp, flux_path)
     finally:
+        if dst is not None and not dst._mmap.closed:
+            dst._mmap.close()
+        sensible._mmap.close()
+        latent._mmap.close()
         if tmp.exists():
             tmp.unlink()
 
@@ -370,11 +420,14 @@ def convert_era5_grib(
     output_dtype: str = "float32", sum_dtype: str = "float64",
     overwrite: bool = False, derive_flux: bool = True,
     skip_incomplete_last_day: bool = True, block_pixels: int = 256,
+    _annual_selection=None,
 ) -> dict:
-    """Convert one or more ERA5 GRIB files, streaming to aligned daily NPY arrays.
+    """Convert ERA5 GRIB files to aligned daily or hourly NPY arrays.
 
-    `period_label` only names files; actual date coverage is saved separately.
-    Default daily values average four sampled UTC times; not all 24 hours.
+    Daily mode uses the original period_label and four-time mean.
+    Hourly mode writes one calendar year at a time (YYYY-YYYY+1_hourly),
+    with real date coverage in each year's sidecars. No decadal temporary array.
+    _annual_selection is internal preflight state shared by the same converter.
     """
     if variable is not None and variables is not None:
         raise ValueError("Select either variable or variables")
@@ -408,15 +461,45 @@ def convert_era5_grib(
     right = date.fromisoformat(end_date) if end_date else None
     if left and right and right < left:
         raise ValueError("end_date precedes start_date")
-    duplicate_keys = set()
-    days, specs, skipped_last = _inspect(
-        sources, names, desired_hours, left, right,
-        skip_incomplete_last_day=skip_incomplete_last_day,
-        duplicate_keys=duplicate_keys, samples_per_day=samples_per_day,
-    )
-    if samples_per_day == 24:
-        if left is not None and days[0] != left or right is not None and days[-1] != right:
-            raise ValueError("Requested hourly date coverage is incomplete")
+    spans = None
+    if _annual_selection is None:
+        duplicate_keys = set()
+        year_spans = {} if samples_per_day == 24 else None
+        source_snapshot = ([[str(p), p.stat().st_size, p.stat().st_mtime_ns] for p in sources]
+                           if samples_per_day == 24 else None)
+        days, specs, skipped_last = _inspect(
+            sources, names, desired_hours, left, right,
+            skip_incomplete_last_day=skip_incomplete_last_day,
+            duplicate_keys=duplicate_keys, samples_per_day=samples_per_day,
+            year_spans=year_spans,
+        )
+        if samples_per_day == 24:
+            if (left is not None and days[0] != left) or (right is not None and days[-1] != right):
+                raise ValueError("Requested hourly date coverage is incomplete")
+            reports = []
+            for year in sorted({d.year for d in days}):
+                selected = [d for d in days if d.year == year]
+                duplicates = {key for key in duplicate_keys if key[1].year == year}
+                skipped = skipped_last if skipped_last and skipped_last["date"][:4] == str(year) else None
+                print(f"ERA5 hourly year {year}: {len(selected)} days, {24 * len(selected)} hours", flush=True)
+                reports.append(convert_era5_grib(
+                    sources, root, variables=names, period_label=f"{year}-{year+1}",
+                    hours=desired_hours, samples_per_day=24, spatial_stride=spatial_stride,
+                    mask=mask, flux_units=flux_units, output_dtype=output_dtype,
+                    sum_dtype=sum_dtype, overwrite=overwrite, derive_flux=derive_flux,
+                    skip_incomplete_last_day=skip_incomplete_last_day, block_pixels=block_pixels,
+                    _annual_selection=(selected, specs, skipped, duplicates, year_spans[year], source_snapshot),
+                ))
+            if len(reports) == 1:
+                return reports[0]
+            return {"period_label": period_label, "output_samples_per_day": 24,
+                    "actual_first_date": days[0].isoformat(), "actual_last_date": days[-1].isoformat(),
+                    "n_observations": len(days) * 24, "skipped_incomplete_last_day": skipped_last,
+                    "annual_reports": reports}
+    else:
+        if samples_per_day != 24:
+            raise ValueError("Internal annual selection is only valid for hourly data")
+        days, specs, skipped_last, duplicate_keys, spans, source_snapshot = _annual_selection
     if duplicate_keys:
         print(f"ERA5 preflight: {len(duplicate_keys):,} duplicated variable/timestamp keys; "
               "comparing field values during decoding...", flush=True)
@@ -428,6 +511,9 @@ def convert_era5_grib(
         for name in names
     }
     derive_flux = derive_flux and FLUX_VARIABLES.issubset(names)
+    if samples_per_day == 24 and derive_flux and flux_units == "native":
+        if specs["avg_ishf"][1:] != specs["avg_slhtf"][1:]:
+            raise ValueError("Cannot sum native fluxes with different units or step types; use W_m-2")
     flux_path = root / "DATA" / "Fluxes" / f"Flux_{period_label}_{suffix}.npy"
     sidecar_label = f"{period_label}_{names[0]}" if len(names) == 1 else period_label
     if samples_per_day == 24:
@@ -440,13 +526,65 @@ def convert_era5_grib(
     destinations = [*paths.values(), metadata_path, dates_path, lats_path, lons_path]
     if derive_flux:
         destinations.append(flux_path)
+    annual_config = None
+    if samples_per_day == 24:
+        # Completed annual files can be reused only for the same input snapshot
+        # and conversion settings. Metadata is the last file published.
+        if isinstance(mask, (str, Path)):
+            mask_path = Path(mask)
+            if not mask_path.is_absolute():
+                mask_path = root / mask_path
+            mask_digest = hashlib.sha256(mask_path.read_bytes()).hexdigest()
+        elif mask is None:
+            mask_digest = None
+        else:
+            mask_digest = hashlib.sha256(np.asarray(mask, dtype=bool).tobytes()).hexdigest()
+        if [[str(p), p.stat().st_size, p.stat().st_mtime_ns] for p in sources] != source_snapshot:
+            raise RuntimeError("GRIB source files changed after preflight; stop concurrent writes")
+        annual_config = {
+            "input_files": source_snapshot,
+            "variables": sorted(names), "first_date": days[0].isoformat(),
+            "last_date": days[-1].isoformat(), "spatial_stride": str(spatial_stride),
+            "mask_sha256": mask_digest, "flux_units": flux_units,
+            "dtype": output_dtype, "derive_flux": bool(derive_flux),
+        }
     if not overwrite:
         existing = [str(p) for p in destinations if p.exists()]
         if existing:
+            if annual_config is not None and len(existing) == len(destinations):
+                try:
+                    saved = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    if saved.get("annual_config") != annual_config:
+                        raise ValueError("Input files, requested dates or conversion settings changed")
+                    expected_dates = (np.asarray([str(d) for d in days], dtype="datetime64[D]").astype("datetime64[h]")[:, None]
+                                      + np.arange(24).astype("timedelta64[h]")).reshape(-1)
+                    if not np.array_equal(np.load(dates_path, allow_pickle=False), expected_dates):
+                        raise ValueError("Timestamp sidecar does not match the requested year")
+                    grid = tuple(saved["grid_shape"])
+                    if len(grid) != 2 or any(n <= 0 for n in grid) or saved.get("n_observations") != n_samples:
+                        raise ValueError("Invalid annual grid or observation count")
+                    for coordinate_file in (lats_path, lons_path):
+                        coords = np.load(coordinate_file, allow_pickle=False)
+                        if coords.shape != grid or not np.isfinite(coords).all():
+                            raise ValueError(f"Invalid coordinates: {coordinate_file}")
+                    for path in [*paths.values(), *([flux_path] if derive_flux else [])]:
+                        arr = np.load(path, mmap_mode="r", allow_pickle=False)
+                        try:
+                            if (arr.shape != (int(np.prod(grid)), n_samples) or
+                                    arr.dtype != np.dtype(output_dtype) or
+                                    arr.offset + arr.nbytes != path.stat().st_size):
+                                raise ValueError(f"Invalid NPY shape/dtype/size: {path}")
+                        finally:
+                            arr._mmap.close()
+                    print(f"ERA5: complete annual output {period_label} already exists; skipping", flush=True)
+                    return saved
+                except (OSError, ValueError, KeyError, TypeError, EOFError) as exc:
+                    raise FileExistsError(f"Cannot reuse annual output {period_label}: {exc}. "
+                                          "Select only this year and use overwrite=True to rebuild.") from exc
             raise FileExistsError("Outputs already exist; use overwrite=True: " + ", ".join(existing))
     root.mkdir(parents=True, exist_ok=True)
     codes = _eccodes()
-    with tempfile.TemporaryDirectory(prefix=f".era5_{suffix}_", dir=root) as work:
+    with tempfile.TemporaryDirectory(prefix=f".era5_{suffix}_", dir=root) as work, ExitStack() as mappings:
         working = Path(work)
         accumulators = {}
         counts = {name: np.zeros(n_samples, dtype=np.uint8) for name in names}
@@ -458,7 +596,7 @@ def convert_era5_grib(
         skipped_duplicates = 0
         decoded = 0
         print(f"ERA5: decoding {suffix} GRIB fields to disk-backed arrays...", flush=True)
-        for source, index, message in _iter_messages(codes, sources, headers_only=False):
+        for source, index, message in _iter_messages(codes, sources, headers_only=False, spans=spans):
             name = _canonical_name(_get(codes, message, "shortName", ""))
             if name not in paths:
                 continue
@@ -486,6 +624,8 @@ def convert_era5_grib(
                         shape=(count_pixels, n_samples) if samples_per_day == 24 else (n_days, count_pixels),
                         fortran_order=samples_per_day == 24,
                     )
+                    if samples_per_day == 24:
+                        mappings.callback(accumulators[key]._mmap.close)
             elif _grid_spec(codes, message) != specs[name][0]:
                 raise ValueError(f"Grid changed while decoding {name}, {source.name} message {index}")
             flat = np.asarray(codes.codes_get_array(message, "values"), dtype=np.float64)
@@ -527,6 +667,10 @@ def convert_era5_grib(
                 accumulators[name][i] += field
             counts[name][i] += 1
             decoded += 1
+            if samples_per_day == 24 and decoded % 256 == 0:
+                # Limit dirty pages during sustained writes on Windows.
+                for accumulator in accumulators.values():
+                    accumulator.flush()
             if decoded % 4000 == 0:
                 print(f"ERA5: decoded {decoded:,} fields", flush=True)
         if skipped_duplicates:
@@ -537,6 +681,12 @@ def convert_era5_grib(
         for name in names:
             if not np.all(counts[name] == (1 if samples_per_day == 24 else len(desired_hours))):
                 raise RuntimeError(f"Header/data scan mismatch for {name}: {counts[name]}")
+        if annual_config is not None:
+            if [[str(p), p.stat().st_size, p.stat().st_mtime_ns] for p in sources] != source_snapshot:
+                raise RuntimeError("GRIB source files changed during decoding; no output published")
+            if overwrite and metadata_path.exists():
+                metadata_path.unlink()
+        for name in names:
             unit = specs[name][1]
             step_type = specs[name][2]
             if name in FLUX_VARIABLES and flux_units == "W_m-2" and samples_per_day == 1:
@@ -564,6 +714,7 @@ def convert_era5_grib(
             _make_flux_sum(
                 paths["avg_ishf"], paths["avg_slhtf"], flux_path,
                 overwrite=overwrite, dtype=output_dtype, block_pixels=block_pixels,
+                time_order=samples_per_day == 24,
             )
         metadata_dir.mkdir(parents=True, exist_ok=True)
         timestamps = np.asarray([str(d) for d in days], dtype="datetime64[D]")
@@ -608,7 +759,14 @@ def convert_era5_grib(
             "input_files": [str(path) for path in sources],
             "metadata_file": str(metadata_path),
         }
-        metadata_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        if annual_config is not None:
+            report["annual_config"] = annual_config
+            # Publish the completion marker only after all arrays and sidecars.
+            tmp_metadata = working / "annual_metadata.json"
+            tmp_metadata.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_metadata, metadata_path)
+        else:
+            metadata_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"ERA5 finished: {n_samples:,} observations ({n_days:,} days), grid={grid_shape}", flush=True)
         return report
 

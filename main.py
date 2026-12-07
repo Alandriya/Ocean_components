@@ -837,8 +837,8 @@ def main():
     # --------------------------------------------------------------------------
     task = "grib"
     grib_files = (
-        Path(files_path_prefix) / "DATA" / "GRIB" / "sensible_1979-1989_hourly.grib",
-        Path(files_path_prefix) / "DATA" / "GRIB" / "latent_1979-1989_hourly.grib",
+        Path(files_path_prefix) / "DATA" / "GRIB" / "sensible_hourly_1979-1989.grib",
+        Path(files_path_prefix) / "DATA" / "GRIB" / "latent_hourly_1979-1989.grib",
     )
 
     grib_variables = ("avg_ishf", "avg_slhtf")
@@ -853,7 +853,7 @@ def main():
     grib_flux_units = "W_m-2"
     grib_output_dtype = "float32"
     grib_sum_dtype = "float64"
-    grib_derive_flux = True
+    grib_derive_flux = False
     grib_overwrite = False
     samples_per_day = 24  # 1 = grouped (old workflow), 24 = hourly (no grouping)
     # --------------------------------------------------------------------------
