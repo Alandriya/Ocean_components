@@ -274,14 +274,27 @@ def _inspect(sources, variables, hours, first_date, last_date, *, skip_incomplet
     required = set(hours)
     skipped = None
     if skip_incomplete_last_day:
-        end = all_days[-1]
-        missing = {name: sorted(required - group.get(end, set())) for name, group in by_variable.items()}
-        missing = {name: gaps for name, gaps in missing.items() if gaps}
-        if missing:
+        # Hourly archives may end with two consecutive incomplete UTC days.
+        # Keep the original one-day tolerance for grouped (daily) conversion.
+        max_skipped = 2 if samples_per_day == 24 else 1
+        for _ in range(max_skipped):
+            end = all_days[-1]
+            missing = {name: sorted(required - group.get(end, set()))
+                       for name, group in by_variable.items()}
+            missing = {name: gaps for name, gaps in missing.items() if gaps}
+            if not missing:
+                break
             if len(all_days) == 1:
                 raise ValueError(f"No complete dates: {end} missing {missing}")
+            if samples_per_day == 24 and (end - all_days[-2]).days != 1:
+                raise ValueError(f"Missing calendar day before {end}")
             all_days.pop()
-            skipped = {"date": end.isoformat(), "missing_utc_hours": missing}
+            entry = {"date": end.isoformat(), "missing_utc_hours": missing}
+            if skipped is None:
+                skipped = entry
+            else:
+                # Preserve the existing single-day metadata keys for readers.
+                skipped.setdefault("additional_days", []).append(entry)
             print(f"ERA5 preflight: skipped incomplete last day {end}", flush=True)
     for name, group in by_variable.items():
         for day in all_days:
@@ -480,7 +493,15 @@ def convert_era5_grib(
             for year in sorted({d.year for d in days}):
                 selected = [d for d in days if d.year == year]
                 duplicates = {key for key in duplicate_keys if key[1].year == year}
-                skipped = skipped_last if skipped_last and skipped_last["date"][:4] == str(year) else None
+                # Preserve the skipped-day details for each affected output year.
+                skipped_entries = ([{key: skipped_last[key] for key in ("date", "missing_utc_hours")},
+                                    *skipped_last.get("additional_days", [])]
+                                   if skipped_last else [])
+                skipped_entries = [entry for entry in skipped_entries
+                                   if entry["date"][:4] == str(year)]
+                skipped = dict(skipped_entries[0]) if skipped_entries else None
+                if len(skipped_entries) > 1:
+                    skipped["additional_days"] = skipped_entries[1:]
                 print(f"ERA5 hourly year {year}: {len(selected)} days, {24 * len(selected)} hours", flush=True)
                 reports.append(convert_era5_grib(
                     sources, root, variables=names, period_label=f"{year}-{year+1}",

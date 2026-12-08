@@ -590,7 +590,7 @@ def run_selected_task(task, **settings):
 def main():
     """Configure numerical workflows and run the selected task."""
     files_path_prefix = SHARED_DATA_PREFIX
-    start_year = 1979  # default: full period; 1979 for the first decade
+    start_year = 2019  # default: full period; 1979 for the first decade
     # --------------------------------------------------------------------------
     # STATIONARY SPATIAL DIAGNOSTICS: anomalies, quintiles, daily classes.
     # task = "stationary_spatial"
@@ -837,8 +837,8 @@ def main():
     # --------------------------------------------------------------------------
     task = "grib"
     grib_files = (
-        Path(files_path_prefix) / "DATA" / "GRIB" / "sensible_hourly_1979-1989.grib",
-        Path(files_path_prefix) / "DATA" / "GRIB" / "latent_hourly_1979-1989.grib",
+        Path(files_path_prefix) / "DATA" / "GRIB" / "sensible_hourly_2019-2026.grib",
+        Path(files_path_prefix) / "DATA" / "GRIB" / "latent_hourly_2019-2026.grib",
     )
 
     grib_variables = ("avg_ishf", "avg_slhtf")
