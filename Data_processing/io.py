@@ -72,6 +72,46 @@ def field_candidates(root, name, start_year, end_year, *, samples_per_day=1):
             for pattern in ("{name}_{period}_{suffix}.npy", "{name}_{suffix}_{period}.npy")]
 
 
+def hourly_field_paths(root, name, start_year, end_year, *, first_date=None, last_date=None):
+    """Resolve annual hourly NPY files in chronological order, or a legacy period file.
+
+    ``start_year`` and ``end_year`` define a half-open calendar-year interval.
+    Optional inclusive endpoint dates restrict the required input years. When
+    the first requested day is January 1 inside the period, also include the
+    previous annual file if available for the one-hour boundary transition.
+    Annual files take priority; missing years are never silently skipped or
+    filled using a mixture of annual and legacy files for one variable.
+    """
+    begin, end = date(start_year, 1, 1), date(end_year, 1, 1)
+    left = date.fromisoformat(str(first_date)) if first_date is not None else begin
+    right = date.fromisoformat(str(last_date)) if last_date is not None else end - timedelta(days=1)
+    if not begin <= left <= right < end:
+        raise ValueError(f"Hourly coefficient dates {left}..{right} outside {begin}..{end} (exclusive)")
+
+    def find_year(year):
+        """Find the existing annual file in the supported naming layouts."""
+        candidates = field_candidates(root, name, year, year + 1, samples_per_day=24)
+        return next((p.resolve() for p in candidates if p.is_file()), None)
+
+    years = range(left.year, right.year + 1)
+    annual = {year: find_year(year) for year in years}
+    if not any(annual.values()):
+        legacy = next((p.resolve() for p in field_candidates(
+            root, name, start_year, end_year, samples_per_day=24) if p.is_file()), None)
+        if legacy is not None:
+            return (legacy,)
+    missing = [year for year, path in annual.items() if path is None]
+    if missing:
+        raise FileNotFoundError(f"Missing annual hourly NPY for {name}: years {missing}. "
+                                "Convert these years or restrict coefficient_first_date/last_date.")
+    paths = list(annual.values())
+    if left.year > start_year and left.month == 1 and left.day == 1:
+        previous = find_year(left.year - 1)
+        if previous is not None:
+            paths.insert(0, previous)
+    return tuple(paths)
+
+
 def read_field_timestamps(root, path, *, samples_per_day=24):
     """Read the actual timestamp index of a converted hourly array; never infer it."""
     if samples_per_day != 24:

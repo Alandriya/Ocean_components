@@ -273,10 +273,21 @@ def _process_stage(*, key, width, a, b, mask, first_label, parent, input_identit
 def run_continuous_cf(files_path_prefix, names=("sensible", "latent"), *,
                       n_bins_2d=12, method="np", correlation_window=14,
                       mean_width=7, mask=None, overwrite=False, resume=True,
-                      checkpoint_every=50, progress_seconds=30.0):
-    """Calculate the existing rolling C/F/FS statistics with restart support.
+                      checkpoint_every=50, progress_seconds=30.0,
+                      samples_per_day=1, start_year=None, end_year=None,
+                      correlation_hours=None, mean_hours=None,
+                      first_hour=None, last_hour=None):
+    """Calculate rolling C/F/FS for daily or hourly A/B with restart support.
 
-    The output paths and endpoint labels are identical to the original workflow.
+    Daily mode reads the continuous manifest exactly as before. Hourly mode
+    reads the collected A/B arrays for ``[start_year, end_year)``. The original
+    window settings are in days; hourly mode multiplies them by 24 unless
+    explicit ``correlation_hours`` or ``mean_hours`` overrides are supplied.
+    Optional ``first_hour`` and ``last_hour`` delimit the input A/B endpoints
+    by period-relative offsets (inclusive start, exclusive stop). The first
+    output is labeled at the end of its first complete rolling window.
+
+    The daily output paths and endpoint labels are identical to the original workflow.
     With resume=True (default), valid partial *and completed* checkpoints take
     priority over overwrite. overwrite=True permits replacing an old unverified
     array at successful completion. To intentionally recalculate verified output,
@@ -284,6 +295,23 @@ def run_continuous_cf(files_path_prefix, names=("sensible", "latent"), *,
     rather than mixing old and new windows. Checkpoints are durable every
     checkpoint_every windows or progress_seconds seconds, whichever comes first.
     """
+    if samples_per_day not in (1, 24):
+        raise ValueError("samples_per_day must be 1 or 24")
+    if samples_per_day == 24:
+        if start_year is None or end_year is None:
+            raise ValueError("Hourly C/F/FS requires the collected A/B period (start_year, end_year)")
+        if correlation_hours is None:
+            correlation_hours = correlation_window * 24
+        if mean_hours is None:
+            mean_hours = mean_width * 24
+        return run_hourly_cf(
+            files_path_prefix, names, start_year=start_year, end_year=end_year,
+            n_bins_2d=n_bins_2d, method=method, mask=mask,
+            correlation_hours=correlation_hours, mean_hours=mean_hours,
+            first_hour=first_hour, last_hour=last_hour,
+            overwrite=overwrite, resume=resume, checkpoint_every=checkpoint_every,
+            progress_seconds=progress_seconds,
+        )
     if correlation_window < 3 or mean_width < 1:
         raise ValueError("Invalid window sizes")
     if method not in ("np", "sp"):
@@ -340,4 +368,69 @@ def run_continuous_cf(files_path_prefix, names=("sensible", "latent"), *,
             completed_before += len(a) - width + 1
         print(f"{tag} ALL COMPLETE: {completed_before:,}/{grand_total:,}; "
               f"total run time={_duration(time.monotonic()-started)}", flush=True)
+    return result
+
+
+def run_hourly_cf(files_path_prefix, names=("sensible", "latent"), *,
+                  start_year, end_year, n_bins_2d=12, method="sp",
+                  correlation_hours=336, mean_hours=168, first_hour=None, last_hour=None,
+                  mask=None, overwrite=False, resume=True, checkpoint_every=50,
+                  progress_seconds=30.0):
+    """Compute hourly C/F/FS using the unchanged rolling statistics and checkpoints.
+
+    Window widths are numbers of hourly A/B observations, not days. Defaults
+    preserve the daily workflow's 14-day and 7-day physical window lengths.
+    Endpoint labels remain absolute hourly labels. No daily arrays are touched.
+    """
+    from Data_processing.hourly_maps import coefficient_source, coefficient_directory
+
+    if (type(correlation_hours) is not int or correlation_hours < 3 or
+            type(mean_hours) is not int or mean_hours < 1):
+        raise ValueError("C requires at least 3 hours and F/FS at least 1 hour")
+    if checkpoint_every < 1 or not np.isfinite(progress_seconds) or progress_seconds <= 0:
+        raise ValueError("checkpoint_every and progress_seconds must be positive")
+    pa, a, fa, la, ra = coefficient_source(
+        files_path_prefix, names, n_bins_2d, method, "A", start_year, end_year,
+        start=first_hour, stop=last_hour)
+    pb, b, fb, lb, rb = coefficient_source(
+        files_path_prefix, names, n_bins_2d, method, "B", start_year, end_year,
+        start=first_hour, stop=last_hour)
+    if fa + la != fb + lb or fa + ra != fb + rb:
+        raise ValueError("Hourly A/B endpoint labels do not match")
+    a, b = a[la:ra], b[lb:rb]
+    if (a.ndim != 4 or b.ndim != 4 or a.shape[1] != 2 or b.shape[1] != 4 or
+            len(a) != len(b) or a.shape[2:] != b.shape[2:]):
+        raise ValueError("Expected aligned A=(T,2,H,W) and B=(T,4,H,W)")
+    if len(a) < max(correlation_hours, mean_hours):
+        raise ValueError(f"Only {len(a)} hourly A/B observations; need at least "
+                         f"{max(correlation_hours, mean_hours)}. Extend A/B or choose shorter windows.")
+    first_label = fa + la
+    parent = coefficient_directory(files_path_prefix, names, n_bins_2d, method, start_year, end_year)
+    water = load_water_mask(mask, a.shape[2:])
+    source_stamps = {"A": _source_stamp(pa), "B": _source_stamp(pb)}
+    identity = {"sources": source_stamps, "mask_sha256": hashlib.sha256(water.tobytes()).hexdigest(),
+                "method": method, "names": list(names), "n_bins_2d": int(n_bins_2d),
+                "source_first_label": first_label, "source_shape_A": list(a.shape),
+                "source_shape_B": list(b.shape), "samples_per_day": 24}
+
+    def check_sources():
+        """Refuse to mix windows from changed A/B arrays."""
+        if {"A": _source_stamp(pa), "B": _source_stamp(pb)} != source_stamps:
+            raise RuntimeError("Hourly A/B changed during C/F computation")
+
+    stages = (("C", correlation_hours), ("F", mean_hours), ("FS", mean_hours))
+    total = sum(len(a) - width + 1 for _, width in stages)
+    tag = f"[hourly_cf][{names[0]}-{names[1]}][{method}]"
+    completed, result = 0, {}
+    with _exclusive_lock(parent / ".derived_cf.lock"):
+        print(f"{tag} {len(a):,} hourly A/B observations; C={correlation_hours} h; "
+              f"F/FS={mean_hours} h", flush=True)
+        for key, width in stages:
+            check_sources()
+            result[key] = _process_stage(key=key, width=width, a=a, b=b, mask=water,
+                first_label=first_label, parent=parent, input_identity=identity,
+                overwrite=overwrite, resume=resume, checkpoint_every=checkpoint_every,
+                progress_seconds=progress_seconds, tag=tag, completed_before=completed,
+                grand_total=total, check_sources=check_sources)
+            completed += len(a) - width + 1
     return result

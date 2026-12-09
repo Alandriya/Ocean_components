@@ -17,7 +17,7 @@ import numpy as np
 
 from Data_processing.io import BASE_DATE, load_field, load_spectral_field, read_ocean_mask, start_label
 from Plotting.paths import plot_path
-from Plotting.video import frame_directory, frame_date
+from Plotting.video import frame_directory, frame_date, resolution_folder, map_frame_prefix
 
 
 def save_figure(figure, filename, *args, **kwargs):
@@ -89,6 +89,8 @@ def _add_colorbar(fig, ax, image):
     cax = divider.append_axes("right", size="3.2%", pad=0.05)
     colorbar = fig.colorbar(image, cax=cax)
     colorbar.ax.tick_params(labelsize=9, pad=2)
+    from Plotting.map_workflows import _set_decimal_colorbar
+    _set_decimal_colorbar(colorbar)
     return colorbar
 
 
@@ -123,13 +125,14 @@ def plot_variables(files_path_prefix, start_year, end_year, *, day=0, video_fram
         fig, axes = plt.subplots(1, len(names), figsize=(6 * len(names), 5), squeeze=False)
         for ax, name, array in zip(axes[0], names, fields):
             im = _draw_map(ax, array[day], NAMES_EN[name], video_frames=video_frames)
-            fig.colorbar(im, ax=ax, shrink=0.8)
+            from Plotting.map_workflows import _set_decimal_colorbar
+            _set_decimal_colorbar(fig.colorbar(im, ax=ax, shrink=0.8))
         timestamp = BASE_DATE + timedelta(days=start_label(start_year) - 1 + day)
         if video_frames:
             fig.suptitle(frame_date(timestamp))
         fig.tight_layout()
-        outputs.append(save_figure(fig, plot_path(root, "Variables", folder, *frame_directory(video_frames),
-                                                 f"{start_year}-{end_year}_{day:05d}.png"), dpi=200))
+        outputs.append(save_figure(fig, plot_path(root, "Variables", folder, resolution_folder(1),
+                                                 f"{map_frame_prefix(video_frames, period=(start_year, end_year))}{day:05d}.png"), dpi=200))
         plt.close(fig)
     return outputs
 
@@ -291,11 +294,19 @@ def plot_mean_year(files_path_prefix, category, name, start_year, end_year,
 
 
 def coefficient_frames(files_path_prefix, names, n_bins_2d, method, coefficient,
-                       *, start=None, stop=None, step=1, video_frames=False):
+                       *, start=None, stop=None, step=1, video_frames=False,
+                       samples_per_day=1, start_year=None, end_year=None):
     """Generate PNG frames with fixed per-channel color limits over [start, stop)."""
+    if samples_per_day == 24:
+        from Plotting.map_workflows import coefficient_frames as render_hourly
+        return render_hourly(files_path_prefix, names, n_bins_2d, method, coefficient,
+                             start=start, stop=stop, step=step, video_frames=video_frames,
+                             samples_per_day=24, start_year=start_year, end_year=end_year)
+    if samples_per_day != 1:
+        raise ValueError("samples_per_day must be 1 or 24")
     from Plotting.map_workflows import _coefficient_frame_norms
     from Plotting.language import get_plot_language
-    from Plotting.video import frame_date, frame_directory
+    from Plotting.video import frame_date
 
     root = Path(files_path_prefix)
     folder = "Nonparametric_2d" if method == "np" else "Semiparametric_2d"
@@ -326,7 +337,8 @@ def coefficient_frames(files_path_prefix, names, n_bins_2d, method, coefficient,
         fig.tight_layout()
         saved = save_figure(fig, plot_path(root, "Coefficients", coefficient,
                                            f"{names[0]}-{names[1]}", method,
-                                           *frame_directory(video_frames), f"frame_{i:05d}.png"))
+                                           resolution_folder(1),
+                                           f"{map_frame_prefix(video_frames, n_bins_2d=n_bins_2d)}{i:05d}.png"))
         frames.append(saved)
         plt.close(fig)
     return frames
@@ -353,7 +365,8 @@ def _get_ffmpeg_executable() -> str:
 
 
 def coefficient_video(files_path_prefix, names, method, coefficient, *, fps=5,
-                      start=None, stop=None, step=None, video_frames=False):
+                      start=None, stop=None, step=None, video_frames=False,
+                      samples_per_day=1, start_year=None, end_year=None, n_bins_2d=12):
     """Encode cached PNG frames into H.264 MP4 with no external PATH requirement.
 
     The files may have non-contiguous frame numbers. If start/stop are provided,
@@ -362,16 +375,68 @@ def coefficient_video(files_path_prefix, names, method, coefficient, *, fps=5,
 
     Using raw RGB frames over stdin avoids FFmpeg's OS-dependent glob behavior.
     The source PNGs are not modified and the original numerical data are untouched.
-    Set video_frames=True to encode the separately stored labeled frames.
+    Set video_frames=True to select the labeled filename prefix.
     """
-    from PIL import Image
-
     root = Path(files_path_prefix)
     directory = root / "Plots" / "Coefficients" / coefficient / f"{names[0]}-{names[1]}" / method
-    directory = directory.joinpath(*frame_directory(video_frames))
+    suffix = "" if video_frames else "_plain"
+    period = None
+    if samples_per_day == 24:
+        from Data_processing.hourly_maps import hour_bounds, coefficient_source
+        period = (start_year, end_year)
+        # Derive the actual expected endpoints, including transition warmup.
+        base, _ = hour_bounds(start_year, end_year)
+        requested_lo, _ = hour_bounds(start_year, end_year, start, stop)
+        _, data, first, left, right = coefficient_source(
+            root, names, n_bins_2d, method, coefficient, start_year, end_year,
+            start=start, stop=stop)
+        stride = 1 if step is None else step
+        if not isinstance(stride, int) or stride < 1:
+            raise ValueError("step must be a positive integer")
+        expected_start = first + left - base
+        expected_start += (requested_lo - base - expected_start) % stride
+        expected = range(expected_start, first + right - base, stride)
+        del data
+    elif samples_per_day == 1:
+        expected = None
+    else:
+        raise ValueError("samples_per_day must be 1 or 24")
+    resolution = resolution_folder(samples_per_day)
+    directory = directory / resolution
+    prefix = map_frame_prefix(video_frames, period=period, n_bins_2d=n_bins_2d)
+    identity = f"_{start_year}-{end_year}" if period is not None else ""
+    target = plot_path(root, "Videos", "Coefficients", coefficient, f"{names[0]}-{names[1]}",
+                       method, resolution, f"{coefficient}_{method}{identity}_bins{n_bins_2d}{suffix}.mp4")
+    return _encode_frames(directory, target, fps=fps, start=start, stop=stop, step=step,
+                          expected=expected, prefix=prefix)
+
+
+def flux_video(files_path_prefix, start_year, end_year, *, fps=5, start=0, stop=None,
+               step=1, video_frames=False):
+    """Encode hourly heat-flux maps using the same ordered-frame encoder."""
+    from Data_processing.hourly_maps import hour_bounds
+    root = Path(files_path_prefix)
+    base, _ = hour_bounds(start_year, end_year)
+    lo, hi = hour_bounds(start_year, end_year, start, stop)
+    if not isinstance(step, int) or step < 1:
+        raise ValueError("step must be a positive integer")
+    directory = root / "Plots" / "Variables" / "Heat-fluxes" / resolution_folder(24)
+    prefix = map_frame_prefix(video_frames, period=(start_year, end_year))
+    suffix = "" if video_frames else "_plain"
+    target = plot_path(root, "Videos", "Variables", "Heat-fluxes", resolution_folder(24),
+                       f"Fluxes_{start_year}-{end_year}{suffix}.mp4")
+    return _encode_frames(directory, target, fps=fps, start=lo-base, stop=hi-base, step=step,
+                          expected=range(lo-base, hi-base, step), prefix=prefix)
+
+
+def _encode_frames(directory, target, *, fps, start=None, stop=None, step=None, expected=None,
+                   prefix="frame_"):
+    """Encode sorted cached PNGs; reject missing hourly frames before starting FFmpeg."""
+    from PIL import Image
+
     frames = sorted(
-        ((int(path.stem.removeprefix("frame_")), path) for path in directory.glob("frame_*.png")
-         if path.stem.removeprefix("frame_").isdigit()),
+        ((int(path.stem.removeprefix(prefix)), path) for path in directory.glob(f"{prefix}*.png")
+         if path.stem.removeprefix(prefix).isdigit()),
         key=lambda item: item[0],
     )
     if start is not None:
@@ -385,11 +450,11 @@ def coefficient_video(files_path_prefix, names, method, coefficient, *, fps=5,
         frames = [(number, path) for number, path in frames if (number - reference) % step == 0]
     if not frames:
         raise FileNotFoundError(f"No coefficient PNG frames matching the selected range in {directory}")
+    if expected is not None and [number for number, _ in frames] != list(expected):
+        raise ValueError(f"Hourly PNG sequence does not match the selected interval in {directory}; "
+                         "render the entire requested interval with the same step first")
     if fps <= 0:
         raise ValueError("fps must be positive")
-
-    target = plot_path(root, "Videos", "Coefficients", f"{names[0]}-{names[1]}",
-                       f"{coefficient}_{method}{'_video_frames' if video_frames else ''}.mp4")
     ffmpeg = _get_ffmpeg_executable()
     with Image.open(frames[0][1]) as first:
         width, height = first.size

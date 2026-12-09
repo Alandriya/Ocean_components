@@ -106,7 +106,24 @@ def create_video(files_path_prefix: str, tmp_dir: str, pic_prefix: str, name: st
 
 def frame_date(timestamp, *, hourly=False):
     """Format the actual observation date, optionally including the hour."""
-    return timestamp.strftime("%d.%m.%Y %H:%M" if hourly else "%d.%m.%Y")
+    return timestamp.strftime("%d.%m.%Y %H:%M UTC" if hourly else "%d.%m.%Y")
+
+
+def resolution_folder(samples_per_day):
+    """Return the output directory name for daily or hourly map sequences."""
+    if samples_per_day not in (1, 24):
+        raise ValueError("samples_per_day must be 1 or 24")
+    return "hourly" if samples_per_day == 24 else "daily"
+
+
+def map_frame_prefix(video_frames, *, period=None, n_bins_2d=None):
+    """Identify a map sequence by its captions, period and optional bin count."""
+    parts = ["frame" if video_frames else "plain"]
+    if period is not None:
+        parts.append(f"{period[0]}-{period[1]}")
+    if n_bins_2d is not None:
+        parts.append(f"bins{n_bins_2d}")
+    return "_".join(parts) + "_"
 
 
 def frame_directory(video_frames):

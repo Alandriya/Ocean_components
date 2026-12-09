@@ -11,7 +11,7 @@ from project_paths import files_path_prefix as SHARED_DATA_PREFIX
 from Plotting.language import set_plot_language
 
 from Plotting.workflows import (
-    plot_spectral_modes, coefficient_video,
+    plot_spectral_modes, coefficient_video, flux_video,
 )
 from Plotting.map_workflows import (
     plot_variables, plot_mean_year, coefficient_frames,
@@ -37,14 +37,37 @@ def main():
 
     # Add panel captions and an observation date to geographic video frames.
     video_frames = True
+    samples_per_day = 24  # 1 = daily, 24 = hourly maps/videos
+    hourly_end_year = 2027  # exclusive; must match the coefficient calculation period
+
+    first_day = 0
+    last_day = 30
+    # first_day = (datetime.datetime(2025, 1, 1)-datetime.datetime(2019, 1, 1)).days
+    # last_day = (datetime.datetime(2026, 1, 1)-datetime.datetime(2019, 1, 1)).days
+    first_hour = 0  # offset from January 1 of start_year, UTC
+    last_hour = 24*90  # exclusive (first seven days); use None for all collected coefficients
+
+    hour_step = 1  # render every hour; 6 = every sixth hour
+    video_source = "coefficients"  # coefficients / fluxes (hourly only)
 
     # Monochrome for stationary maps/regions and individual copula contours.
     monochrome = False
     # monochrome = True  # Black-and-white versions for printing.
 
     files_path_prefix = SHARED_DATA_PREFIX
-    start_year = 19792026
+    start_year = 2026
+    end_year = start_year + 10
+    if start_year == 2019:
+        end_year = 2026
+    elif start_year == 19792026:
+        start_year = 1979
+        end_year = 2026
 
+    names = ("sensible", "latent")
+    # names = ("Flux", "Pressure")
+
+    method = "sp"
+    coefficient = "F"
     # --------------------------------------------------------------------------
     # STATIONARY SPATIAL: render cached anomalies, PDF quintiles, classes.
     # task = "stationary_spatial"   # all three plot types
@@ -144,13 +167,13 @@ def main():
 
     # --------------------------------------------------------------------------
     # COEFFICIENT FRAMES: render A/B/C/F/FS maps for a selected time interval.
-    # task = "coefficient_frames"
+    task = "coefficient_frames"
     n_bins_2d = 12
 
     # --------------------------------------------------------------------------
     # VIDEOS: combine previously generated coefficient frames into a video.
-    task = "videos"
-    fps = 1.2
+    # task = "videos"
+    fps = 1.5
 
     # --------------------------------------------------------------------------
     # STATIONARY: draw saved stationary densities and observed histograms.
@@ -215,21 +238,10 @@ def main():
 
     # ==========================================================================
     # SHARED SETTINGS: select both years explicitly, without implicit overrides.
-    end_year = start_year + 10
-    if start_year == 2019:
-        end_year = 2026
-    elif start_year == 19792026:
-        start_year = 1979
-        end_year = 2026
-
-    names = ("sensible", "latent")
-    # names = ("Flux", "Pressure")
-    first_day = 0
-    last_day = 30
-    # first_day = (datetime.datetime(2025, 1, 1)-datetime.datetime(2019, 1, 1)).days
-    # last_day = (datetime.datetime(2026, 1, 1)-datetime.datetime(2019, 1, 1)).days
-    method = "sp"
-    coefficient = "A"
+    if samples_per_day == 24:
+        if task not in ("variables", "coefficient_frames", "videos"):
+            raise ValueError("Hourly plotting supports variables, coefficient_frames and videos")
+        end_year = hourly_end_year
 
     if task in ("stationary_spatial", "stationary_isolines",
                 "stationary_regions", "stationary_classes"):
@@ -252,7 +264,9 @@ def main():
     if task == "variables":
         return plot_variables(
             files_path_prefix, start_year, end_year,
-            start=first_day, stop=last_day, video_frames=video_frames,
+            start=first_hour if samples_per_day == 24 else first_day,
+            stop=last_hour if samples_per_day == 24 else last_day,
+            samples_per_day=samples_per_day, step=hour_step, video_frames=video_frames,
         )
     if task == "eigenvalues":
         return plot_spectral_modes(
@@ -312,11 +326,24 @@ def main():
     if task == "coefficient_frames":
         return coefficient_frames(
             files_path_prefix, names, n_bins_2d, method,
-            coefficient, start=first_day, stop=last_day, video_frames=video_frames,
+            coefficient, start=first_hour if samples_per_day == 24 else first_day,
+            stop=last_hour if samples_per_day == 24 else last_day,
+            step=hour_step if samples_per_day == 24 else 1, video_frames=video_frames,
+            samples_per_day=samples_per_day, start_year=start_year, end_year=end_year,
         )
     if task == "videos":
+        if samples_per_day == 24 and video_source == "fluxes":
+            return flux_video(files_path_prefix, start_year, end_year, fps=fps,
+                              start=first_hour, stop=last_hour, step=hour_step,
+                              video_frames=video_frames)
+        if video_source != "coefficients":
+            raise ValueError("Use video_source='coefficients' or hourly 'fluxes'")
         return coefficient_video(
             files_path_prefix, names, method, coefficient, fps=fps, video_frames=video_frames,
+            samples_per_day=samples_per_day, start_year=start_year, end_year=end_year,
+            n_bins_2d=n_bins_2d, start=first_hour if samples_per_day == 24 else None,
+            stop=last_hour if samples_per_day == 24 else None,
+            step=hour_step if samples_per_day == 24 else None,
         )
     if task == "stationary":
         return plot_stationary_distributions(

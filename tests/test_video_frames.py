@@ -52,8 +52,9 @@ def test_coefficient_dates_and_titles(tmp_path, monkeypatch, style, language):
         assert plain[0] is None and plain[1] == ['', '']
         assert labeled[0] == (date(2020, 1, 1) + timedelta(days=58+day)).strftime('%d.%m.%Y')
         assert labeled[1] == expected
-        assert labeled[3].parent.name == 'video_frames'
-        assert labeled[3].name == plain[3].name
+        assert labeled[3].parent == plain[3].parent == tmp_path / 'Plots/Coefficients/A/sensible-latent/np/daily'
+        assert labeled[3].name == f'frame_bins12_{day:05d}.png'
+        assert plain[3].name == f'plain_bins12_{day:05d}.png'
         for a, b in zip(plain[2], labeled[2]):
             np.testing.assert_array_equal(a, b)
 
@@ -120,12 +121,12 @@ def test_stationary_class_date(tmp_path, monkeypatch):
     assert titles[1][0] == '2024-02-29' and all(titles[1][1])
 
 
-def test_encoder_uses_video_directory(tmp_path):
-    """Select only the labeled sequence, never unlabeled publication images."""
-    base = tmp_path / 'Plots/Coefficients/A/sensible-latent/np'
+def test_encoder_uses_labeled_prefix(tmp_path):
+    """Select only the labeled sequence in daily, never unlabeled publication images."""
+    base = tmp_path / 'Plots/Coefficients/A/sensible-latent/np/daily'
     base.mkdir(parents=True)
-    Image.new('RGB', (16, 16)).save(base / 'frame_00000.png')
-    with pytest.raises(FileNotFoundError, match='video_frames'):
+    Image.new('RGB', (16, 16)).save(base / 'plain_bins12_00000.png')
+    with pytest.raises(FileNotFoundError, match='daily'):
         workflows.coefficient_video(tmp_path, ('sensible', 'latent'), 'np', 'A', video_frames=True)
 
 
@@ -212,3 +213,47 @@ def test_signed_color_limits_fixed_over_selected_interval(tmp_path, monkeypatch,
     monkeypatch.setattr(workflow, 'save_figure', lambda fig, path, **kw: _capture(fig, path, records))
     workflow.coefficient_frames(tmp_path, ('sensible', 'latent'), 12, 'np', 'F', step=2)
     assert [record[6] for record in records] == [[(-9., 9.)], [(-9., 9.)]]
+
+
+@pytest.mark.parametrize('coefficient,channels,scale', [('A', 2, 6500.), ('B', 4, 8500000.),
+                                                      ('F', 1, 0.00000000001)])
+def test_decimal_colorbars_inside_fixed_canvas(tmp_path, monkeypatch, coefficient, channels, scale):
+    """Check real tick labels, right margins and consistent image dimensions."""
+    parent = tmp_path / 'Coefficients/continuous/2d_bins_12/sensible_latent/Semiparametric_2d'
+    parent.mkdir(parents=True)
+    data = np.linspace(-scale, scale, 2 * channels * 3 * 4).reshape(2, channels, 3, 4)
+    if coefficient == 'B':
+        data = np.abs(data)
+    np.save(parent / f'{coefficient}_2-3.npy', data)
+    sizes, labels, positions = [], [], []
+
+    def capture(fig, path, **kwargs):
+        """Inspect the final renderer and write the actual PNG for size verification."""
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        bars = [ax for ax in fig.axes if getattr(ax, '_colorbar', None) is not None]
+        assert len(bars) == channels
+        frame_labels = []
+        for ax in bars:
+            assert not ax.yaxis.get_offset_text().get_text()
+            tick_texts = [tick.get_text() for tick in ax.get_yticklabels() if tick.get_visible() and tick.get_text()]
+            assert len(set(tick_texts)) == len(tick_texts)
+            assert len(tick_texts) > 1
+            for tick in ax.get_yticklabels():
+                if tick.get_visible() and tick.get_text():
+                    assert 'e' not in tick.get_text().lower()
+                    assert tick.get_window_extent(renderer).x1 <= fig.bbox.x1 - 4
+                    frame_labels.append(tick.get_text())
+        labels.append(frame_labels)
+        positions.append([ax.get_position().bounds for ax in fig.axes])
+        fig.savefig(path)
+        with Image.open(path) as image:
+            sizes.append(image.size)
+        return path
+
+    monkeypatch.setattr(maps, 'save_figure', capture)
+    maps.coefficient_frames(tmp_path, ('sensible', 'latent'), 12, 'sp', coefficient,
+                            video_frames=True)
+    assert sizes[0] == sizes[1]
+    assert labels[0] == labels[1]
+    np.testing.assert_allclose(positions[0], positions[1], rtol=0, atol=1e-10)

@@ -9,6 +9,7 @@ The numerical color scales and source arrays are unchanged.
 from __future__ import annotations
 
 from datetime import date, timedelta
+from functools import partial
 from pathlib import Path
 import re
 
@@ -22,7 +23,7 @@ from Data_processing.io import BASE_DATE, load_field, start_label
 from Data_processing.mean_year import mean_year_parts, mean_year_paths
 from Plotting.paths import plot_path
 from Plotting.language import get_plot_language
-from Plotting.video import frame_date, frame_directory
+from Plotting.video import frame_date, frame_directory, resolution_folder, map_frame_prefix
 
 
 NAMES_EN = {
@@ -121,7 +122,7 @@ def _data_norm(data, name, *, vmin=None, vmax=None):
         data_max += delta
     if name in POSITIVE_RED_NAMES:
         vmax = data_max if data_max > 0.0 else 1.0
-        return mcolors.Normalize(vmin=0.0, vmax=vmax)
+        return mcolors.PowerNorm(gamma=0.35, vmin=0.0, vmax=vmax)
     if name in DIVERGING_NAMES and data_min < 0.0 < data_max:
         limit = max(abs(data_min), abs(data_max))
         return mcolors.TwoSlopeNorm(vmin=-limit, vcenter=0.0, vmax=limit)
@@ -161,13 +162,104 @@ def _draw_map(ax, data, title, *, name="", cmap=None, vmin=None, vmax=None,
     return image
 
 
+def _set_integer_colorbar(colorbar, norm, count=7):
+    """Place approximately uniform colorbar ticks at integer data values."""
+    raw_ticks = np.asarray(
+        norm.inverse(np.linspace(0.0, 1.0, count)),
+        dtype=float,
+    )
+
+    lo = np.ceil(norm.vmin)
+    hi = np.floor(norm.vmax)
+
+    if lo <= hi:
+        ticks = np.unique(
+            np.clip(np.round(raw_ticks), lo, hi)
+        )
+
+        if len(ticks) >= 2:
+            colorbar.set_ticks(ticks)
+            colorbar.formatter = (
+                plt.matplotlib.ticker.StrMethodFormatter("{x:.0f}")
+            )
+            colorbar.update_ticks()
+            return
+
+    colorbar.set_ticks(raw_ticks)
+    _set_decimal_colorbar(colorbar)
+
+
 def _add_colorbar(fig, ax, image):
-    """Compute add colorbar for map workflows from ``fig``, ``ax``, ``image``."""
+    """Add a colorbar with readable ticks for linear and nonlinear norms."""
     divider = make_axes_locatable(ax)
-    cax = divider.append_axes("right", size="3.2%", pad=0.05)
+    cax = divider.append_axes("right", size="3.0%", pad=0.035)
+
     colorbar = fig.colorbar(image, cax=cax)
     colorbar.ax.tick_params(labelsize=9, pad=2)
+
+    if isinstance(image.norm, mcolors.PowerNorm):
+        _set_integer_colorbar(colorbar, image.norm)
+    else:
+        _set_decimal_colorbar(colorbar)
+
     return colorbar
+
+
+def _decimal_tick(value, position=None, *, significant_digits=3):
+    """Format colorbar ticks with significant digits but never an exponent."""
+    if value == 0:
+        return "0"
+    return np.format_float_positional(float(value), precision=significant_digits, unique=False,
+                                      fractional=False, trim="-")
+
+
+def _set_decimal_colorbar(colorbar, *, significant_digits=6):
+    """Use fixed decimal labels, retaining enough digits to distinguish every tick."""
+    ticks = np.asarray(colorbar.get_ticks(), dtype=float)
+    lo, hi = float(colorbar.vmin), float(colorbar.vmax)
+    # Locators may round just outside float32 extrema, where a TwoSlopeNorm
+    # cannot transform the tick to a finite screen coordinate.
+    tolerance = (hi - lo) * 1e-7
+    ticks = np.unique(np.clip(ticks[(ticks >= lo - tolerance) & (ticks <= hi + tolerance)], lo, hi))
+    if len(ticks) < 2:
+        ticks = np.linspace(lo, hi, 5)
+    colorbar.set_ticks(ticks)
+    precision = significant_digits
+    while precision < 17 and len({_decimal_tick(t, significant_digits=precision) for t in ticks}) < len(ticks):
+        precision += 1
+    colorbar.formatter = plt.matplotlib.ticker.FuncFormatter(
+        partial(_decimal_tick, significant_digits=precision))
+    colorbar.update_ticks()
+
+
+def _fit_colorbar_layout(fig, layout):
+    """Reserve space for all colorbar labels without changing the saved canvas size.
+
+    Call once for the first frame; fixed color limits keep tick widths stable
+    across the sequence. Return the subplot parameters for reuse on later frames.
+    """
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    bars = [ax for ax in fig.axes if getattr(ax, "_colorbar", None) is not None]
+    widths = [label.get_window_extent(renderer).width for ax in bars
+              for label in ax.get_yticklabels() if label.get_visible()]
+    widths = [width for width in widths if np.isfinite(width)]
+    if not widths:
+        return {}
+    width = fig.bbox.width
+    # Include the tick marks, label padding and a small outer margin.
+    gap = (max(widths) + 14) / width
+    current = fig.subplotpars
+    right = min(max(current.right, 0.935), 1 - gap)
+    ncols = layout["ncols"]
+    available = right - current.left
+    if ncols > 1 and available > (ncols - 1) * gap:
+        wspace = max(current.wspace, ncols * gap / (available - (ncols - 1) * gap))
+    else:
+        wspace = current.wspace
+    settings = dict(right=right, wspace=wspace)
+    fig.subplots_adjust(**settings)
+    return settings
 
 
 def _mean_year_context(category, name, *, pair=None, method=None,
@@ -216,7 +308,8 @@ def _plot_six_maps(data_cube, name, title, *, saved_to, dpi=300,
     return output
 
 
-def plot_variables(files_path_prefix, start_year, end_year, *, start=0, stop=1, video_frames=False):
+def plot_variables(files_path_prefix, start_year, end_year, *, start=0, stop=1, video_frames=False,
+                   samples_per_day=1, step=1):
     """Create paired heat-flux and three-variable maps for requested days.
 
     Parameters
@@ -228,8 +321,13 @@ def plot_variables(files_path_prefix, start_year, end_year, *, start=0, stop=1, 
     start, stop : int
         Zero-based half-open local observation interval.
     video_frames : bool
-        Add variable captions and observation date; save to a separate directory.
+        Add variable captions and observation date; use a distinct filename prefix.
     """
+    if samples_per_day == 24:
+        return plot_hourly_fluxes(files_path_prefix, start_year, end_year,
+                                  start=start, stop=stop, step=step, video_frames=video_frames)
+    if samples_per_day != 1:
+        raise ValueError("samples_per_day must be 1 or 24")
     root = Path(files_path_prefix)
     outputs = []
     if start < 0 or stop < start:
@@ -242,7 +340,9 @@ def plot_variables(files_path_prefix, start_year, end_year, *, start=0, stop=1, 
             raise IndexError("Requested day interval is outside the available input files")
         for day in range(start, stop):
             fig, axes = plt.subplots(1, len(names), figsize=(6.8 * len(names), 5.6), squeeze=False,
-                                     constrained_layout=True)
+                                     constrained_layout=False)
+            fig.subplots_adjust(left=0.055, right=0.935, bottom=0.075,
+                                top=0.86 if video_frames else 0.965, wspace=0.19)
             for ax, name, array in zip(axes[0], names, fields):
                 image = _draw_map(ax, array[day], (NAMES_RU if get_plot_language() == "ru" else NAMES_EN).get(name, name), name=name, video_frames=video_frames,
                                   show_y_labels=(ax is axes[0][0]))
@@ -250,12 +350,71 @@ def plot_variables(files_path_prefix, start_year, end_year, *, start=0, stop=1, 
             timestamp = BASE_DATE + timedelta(days=start_label(start_year) - 1 + day)
             if video_frames:
                 fig.suptitle(frame_date(timestamp))
+            _fit_colorbar_layout(fig, {"ncols": len(names)})
             outputs.append(save_figure(
                 fig,
-                plot_path(root, "Variables", folder, *frame_directory(video_frames), f"{start_year}-{end_year}_{day:05d}.png"),
+                plot_path(root, "Variables", folder, resolution_folder(1),
+                          f"{map_frame_prefix(video_frames, period=(start_year, end_year))}{day:05d}.png"),
                 dpi=200,
             ))
             plt.close(fig)
+    return outputs
+
+
+def plot_hourly_fluxes(files_path_prefix, start_year, end_year, *, start=0, stop=1,
+                       step=1, video_frames=False):
+    """Render sensible, latent and total flux with fixed per-variable limits."""
+    from Data_processing.hourly_maps import hourly_flux_blocks, hour_timestamp, hour_bounds
+
+    if not isinstance(step, int) or step < 1:
+        raise ValueError("step must be a positive integer")
+    root = Path(files_path_prefix)
+    lo, _ = hour_bounds(start_year, end_year, start, stop)
+    base, _ = hour_bounds(start_year, end_year)
+    blocks = hourly_flux_blocks(root, start_year, end_year, start=start, stop=stop)
+    prefix = map_frame_prefix(video_frames, period=(start_year, end_year))
+    names = ("sensible", "latent", "Flux")
+    labels = NAMES_RU if get_plot_language() == "ru" else NAMES_EN
+    minima, maxima = np.full(3, np.inf), np.full(3, -np.inf)
+    # Scan all selected hours in bounded chunks, even when frames are skipped.
+    for _, sensible, latent in blocks:
+        for left in range(0, len(sensible), 12):
+            a, b = sensible[left:left+12], latent[left:left+12]
+            for j, field in enumerate((a, b, a + b)):
+                finite = field[np.isfinite(field)]
+                if finite.size:
+                    minima[j] = min(minima[j], float(finite.min()))
+                    maxima[j] = max(maxima[j], float(finite.max()))
+    norms = [_data_norm(np.array([low, high]), name)
+             for low, high, name in zip(minima, maxima, names)]
+    outputs = []
+    fitted_layout = None
+    for first, sensible, latent in blocks:
+        for i in range(len(sensible)):
+            label = first + i
+            if (label - lo) % step:
+                continue
+            a, b = sensible[i], latent[i]
+            fig, axes = plt.subplots(1, 3, figsize=(6.8*3, 5.6), squeeze=False,
+                                     constrained_layout=False)
+            adjust = dict(left=0.055, right=0.935, bottom=0.075,
+                          top=0.86 if video_frames else 0.965, wspace=0.19)
+            if fitted_layout is not None:
+                adjust.update(fitted_layout)
+            fig.subplots_adjust(**adjust)
+            try:
+                for j, (ax, name, field) in enumerate(zip(axes[0], names, (a, b, a+b))):
+                    image = _draw_map(ax, field, labels[name], name=name, norm=norms[j],
+                                      video_frames=video_frames, show_y_labels=j == 0)
+                    _add_colorbar(fig, ax, image)
+                if video_frames:
+                    fig.suptitle(frame_date(hour_timestamp(label), hourly=True))
+                if fitted_layout is None:
+                    fitted_layout = _fit_colorbar_layout(fig, {"ncols": 3})
+                outputs.append(save_figure(fig, plot_path(root, "Variables", "Heat-fluxes",
+                    resolution_folder(24), f"{prefix}{label-base:05d}.png"), dpi=200))
+            finally:
+                plt.close(fig)
     return outputs
 
 
@@ -482,16 +641,16 @@ def _coefficient_a_water_mask(root: Path, shape):
 
 
 def _coefficient_a_colorbar(fig, ax, image, norm):
-    """Compute coefficient a colorbar for map workflows from ``fig``, ``ax``, ``image``, ``norm``."""
+    """Add a nonlinear coefficient A colorbar with integer ticks."""
     divider = make_axes_locatable(ax)
-    cax = divider.append_axes("right", size="3.2%", pad=0.05)
-    # Uniform visual spacing; tick labels are the real coefficient values.
-    ticks = np.asarray(norm.inverse(np.linspace(0, 1, 7)), dtype=float)
-    cb = fig.colorbar(image, cax=cax, ticks=ticks)
-    cb.ax.tick_params(labelsize=8, pad=1)
-    cb.formatter = plt.matplotlib.ticker.FuncFormatter(lambda value, pos: f"{value:.3g}")
-    cb.update_ticks()
-    return cb
+    cax = divider.append_axes("right", size="3.0%", pad=0.035)
+
+    colorbar = fig.colorbar(image, cax=cax)
+    colorbar.ax.tick_params(labelsize=8, pad=1)
+
+    _set_integer_colorbar(colorbar, norm)
+
+    return colorbar
 
 
 def _coefficient_frame_norms(data, start, stop, coefficient, norm_builder=_data_norm):
@@ -520,12 +679,12 @@ def _coefficient_layout(coefficient: str, channels_num: int):
     if coefficient in ("B", "B_with_reg") and channels_num == 4:
         return dict(nrows=2, ncols=2, figsize=(12.4, 10.2),
                     axis_order=((0, 0), (1, 1), (0, 1), (1, 0)),
-                    adjust=dict(left=0.055, right=0.972, bottom=0.075,
-                                top=None, wspace=0.16, hspace=0.18))
+                    adjust=dict(left=0.055, right=0.935, bottom=0.075,
+                                top=None, wspace=0.19, hspace=0.16))
     return dict(nrows=1, ncols=channels_num, figsize=(6.55 * channels_num, 5.6),
                 axis_order=tuple((0, idx) for idx in range(channels_num)),
-                adjust=dict(left=0.055, right=0.972, bottom=0.075,
-                            top=None, wspace=0.14, hspace=0.0))
+                adjust=dict(left=0.055, right=0.935, bottom=0.075,
+                            top=None, wspace=0.19, hspace=0.0))
 
 
 def _axis_label_flags(layout, position):
@@ -538,9 +697,9 @@ def _axis_label_flags(layout, position):
 
 def coefficient_frames(files_path_prefix, names, n_bins_2d, method, coefficient,
                        *, start=None, stop=None, step=1,
-                       style="auto", gamma_negative=0.35, gamma_positive=0.35,
+                       style="auto", gamma_negative=0.2, gamma_positive=0.2,
                        show_contours=False, contours_per_side=3, smooth_sigma=0.65,
-                       video_frames=False):
+                       video_frames=False, samples_per_day=1, start_year=None, end_year=None):
     """Generate PNG maps for precomputed coefficient sequences.
 
     For coefficient A, by default use:
@@ -555,25 +714,41 @@ def coefficient_frames(files_path_prefix, names, n_bins_2d, method, coefficient,
     The existing color styles are preserved for B/C/F/FS and style='original',
     with fixed per-channel color limits across [start, stop).
     video_frames : bool
-        Add localized map titles and the endpoint observation date. Save labeled
-        PNGs in a separate video_frames directory; default False omits titles.
+        Add localized map titles and the endpoint observation date. Use distinct
+        filenames for labeled and plain PNGs in the same resolution directory.
     """
     root = Path(files_path_prefix)
-    folder = "Nonparametric_2d" if method == "np" else "Semiparametric_2d"
-    parent = root / "Coefficients" / "continuous" / f"2d_bins_{n_bins_2d}" / f"{names[0]}_{names[1]}" / folder
-    # Match the complete coefficient name, excluding variants such as B_with_reg.
-    files = sorted(path for path in parent.glob("*.npy")
-                   if path.is_file()
-                   and path.stem.rpartition("_")[0] == coefficient
-                   and re.fullmatch(r"[0-9]+-[0-9]+", path.stem.rpartition("_")[2]))
-    if len(files) != 1:
-        raise FileNotFoundError(f"Expected one collected {coefficient} array under {parent}; found {files}")
-    data = np.load(files[0], mmap_mode="r", allow_pickle=False)
-    first_label = int(files[0].stem.rsplit("_", 1)[-1].split("-")[0]) if video_frames else None
+    hourly = samples_per_day == 24
+    if hourly:
+        from Data_processing.hourly_maps import coefficient_source, hour_timestamp, hour_bounds
+        if start_year is None or end_year is None:
+            raise ValueError("Hourly coefficient frames require start_year and end_year")
+        requested_lo, _ = hour_bounds(start_year, end_year, start, stop)
+        base_label, _ = hour_bounds(start_year, end_year)
+        _, data, first_label, start, stop = coefficient_source(
+            root, names, n_bins_2d, method, coefficient, start_year, end_year,
+            start=start, stop=stop)
+        period = (start_year, end_year)
+    elif samples_per_day == 1:
+        folder = "Nonparametric_2d" if method == "np" else "Semiparametric_2d"
+        parent = root / "Coefficients" / "continuous" / f"2d_bins_{n_bins_2d}" / f"{names[0]}_{names[1]}" / folder
+        # Match the complete coefficient name, excluding variants such as B_with_reg.
+        files = sorted(path for path in parent.glob("*.npy")
+                       if path.is_file()
+                       and path.stem.rpartition("_")[0] == coefficient
+                       and re.fullmatch(r"[0-9]+-[0-9]+", path.stem.rpartition("_")[2]))
+        if len(files) != 1:
+            raise FileNotFoundError(f"Expected one collected {coefficient} array under {parent}; found {files}")
+        data = np.load(files[0], mmap_mode="r", allow_pickle=False)
+        first_label = int(files[0].stem.rsplit("_", 1)[-1].split("-")[0]) if video_frames else None
+        stop = len(data) if stop is None else min(int(stop), len(data))
+        start = 0 if start is None else int(start)
+        period = None
+    else:
+        raise ValueError("samples_per_day must be 1 or 24")
+    prefix = map_frame_prefix(video_frames, period=period, n_bins_2d=n_bins_2d)
     labels = NAMES_RU if get_plot_language() == "ru" else NAMES_EN
-    stop = len(data) if stop is None else min(int(stop), len(data))
-    start = 0 if start is None else int(start)
-    if not (0 <= start < stop <= len(data)) or int(step) <= 0:
+    if not (0 <= start < stop <= len(data)) or not isinstance(step, (int, np.integer)) or step <= 0:
         raise ValueError(f"Bad frame interval start={start}, stop={stop}, step={step}, length={len(data)}")
     if style not in ("auto", "original", "nonlinear_contours"):
         raise ValueError("style must be 'auto', 'original' or 'nonlinear_contours'")
@@ -605,13 +780,17 @@ def coefficient_frames(files_path_prefix, names, n_bins_2d, method, coefficient,
         norms = _coefficient_frame_norms(data, start, stop, coefficient)
 
     frames = []
-    for i in range(start, stop, step):
+    fitted_layout = None
+    render_start = start + ((requested_lo - first_label - start) % step) if hourly else start
+    for i in range(render_start, stop, step):
         channels = data[i] if data.ndim == 4 else data[i][None, ...]
         layout = _coefficient_layout(coefficient, len(channels))
         fig, axes = plt.subplots(layout["nrows"], layout["ncols"], figsize=layout["figsize"], squeeze=False,
                                  constrained_layout=False)
         adjust = dict(layout["adjust"])
         adjust["top"] = 0.90 if (video_frames and layout["nrows"] > 1) else (0.86 if video_frames else 0.965)
+        if fitted_layout is not None:
+            adjust.update(fitted_layout)
         fig.subplots_adjust(**adjust)
         try:
             for j, (position, field) in enumerate(zip(layout["axis_order"], channels)):
@@ -670,11 +849,15 @@ def coefficient_frames(files_path_prefix, names, n_bins_2d, method, coefficient,
                 _coefficient_a_colorbar(fig, ax, image, norm)
 
             if video_frames:
-                fig.suptitle(frame_date(BASE_DATE + timedelta(days=first_label + i - 1)),
-                             fontsize=17, y=0.98)
+                stamp = (hour_timestamp(first_label + i) if hourly else
+                         BASE_DATE + timedelta(days=first_label + i - 1))
+                fig.suptitle(frame_date(stamp, hourly=hourly), fontsize=17, y=0.98)
+            if fitted_layout is None:
+                fitted_layout = _fit_colorbar_layout(fig, layout)
             saved = save_figure(fig, plot_path(root, "Coefficients", coefficient,
                                                f"{names[0]}-{names[1]}", method,
-                                               *frame_directory(video_frames), f"frame_{i:05d}.png"))
+                                               resolution_folder(samples_per_day),
+                                               f"{prefix}{first_label + i - base_label if hourly else i:05d}.png"))
             frames.append(saved)
         finally:
             plt.close(fig)

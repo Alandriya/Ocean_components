@@ -57,7 +57,7 @@ def run_selected_task(task, **settings):
     samples_per_day = settings.get("samples_per_day", 1)
     if samples_per_day not in (1, 24):
         raise ValueError("samples_per_day must be 1 or 24")
-    if samples_per_day == 24 and task not in ("grib", "coefficients", "extract_1d_series", "extract_1d_features",
+    if samples_per_day == 24 and task not in ("grib", "coefficients", "derived_cf", "extract_1d_series", "extract_1d_features",
                                              "quantile_hourly", "quantile_hourly_resampling"):
         raise ValueError(f"{task}: hourly resolution is not supported by this task")
 
@@ -304,13 +304,24 @@ def run_selected_task(task, **settings):
                 plot_bins=15, make_plots=False,
             )
         source_files = []
-        for name in names:
-            file = next((candidate for candidate in
-                         field_candidates(root, name, start_year, end_year, samples_per_day=samples_per_day)
-                         if candidate.is_file()), None)
-            if file is None:
-                raise FileNotFoundError(f"Missing input NPY for variable {name}")
-            source_files.append(str(file.resolve()))
+        if samples_per_day == 24:
+            from Data_processing.io import hourly_field_paths
+            for name in names:
+                paths = hourly_field_paths(
+                    root, name, start_year, end_year,
+                    first_date=settings.get("coefficient_first_date"),
+                    last_date=settings.get("coefficient_last_date"),
+                )
+                source_files.append(tuple(str(path) for path in paths))
+                print(f"Hourly coefficient input {name}: {len(paths)} file(s)", flush=True)
+        else:
+            for name in names:
+                file = next((candidate for candidate in
+                             field_candidates(root, name, start_year, end_year, samples_per_day=samples_per_day)
+                             if candidate.is_file()), None)
+                if file is None:
+                    raise FileNotFoundError(f"Missing input NPY for variable {name}")
+                source_files.append(str(file.resolve()))
         return run_parallel_period(
             files_path_prefix=root,
             source_files=source_files,
@@ -343,10 +354,17 @@ def run_selected_task(task, **settings):
                                      methods=normalize_methods(settings.get("coefficient_methods", "both")),
                                      overwrite=overwrite)
     elif task == "derived_cf":
-        return run_continuous_cf(root, names, n_bins_2d=n_bins_2d,
-                                 method=settings["method"], mask=mask,
-                                 correlation_window=settings["correlation_window"],
-                                 mean_width=settings["mean_width"], overwrite=overwrite)
+        return run_continuous_cf(
+            root, names, n_bins_2d=n_bins_2d, method=settings["method"],
+            mask=mask, correlation_window=settings["correlation_window"],
+            mean_width=settings["mean_width"], overwrite=overwrite,
+            resume=settings.get("cf_resume", True), samples_per_day=samples_per_day,
+            start_year=start_year, end_year=end_year,
+            correlation_hours=settings.get("cf_correlation_hours"),
+            mean_hours=settings.get("cf_mean_hours"),
+            first_hour=settings.get("cf_first_hour"),
+            last_hour=settings.get("cf_last_hour"),
+        )
     elif task == "eigenvalues":
         return run_eigenvalues_for_period(
             files_path_prefix=str(root), start_year=start_year, end_year=end_year,
@@ -590,7 +608,28 @@ def run_selected_task(task, **settings):
 def main():
     """Configure numerical workflows and run the selected task."""
     files_path_prefix = SHARED_DATA_PREFIX
-    start_year = 2019  # default: full period; 1979 for the first decade
+    start_year = 2026  # default: full period; 1979 for the first decade
+    end_year = start_year + 10
+    if start_year == 2019:
+        end_year = 2026
+    elif start_year == 19792026:
+        start_year = 1979
+        end_year = 2026
+    elif start_year == 2026:
+        end_year = 2027
+
+    names = ("sensible", "latent")
+    periods = PERIODS
+    coefficient_methods = "sp"
+    method = "sp"
+    n_bins = 144
+    n_bins_2d = 12
+    n_components = 3
+    n_init = 10
+    samples_per_day = 24  # 1 = grouped (old workflow), 24 = hourly (no grouping)
+    dt = 1.0 / samples_per_day  # time unit: days
+    overwrite = True
+    spectral_variables = ("Flux", "SST", "Pressure")
     # --------------------------------------------------------------------------
     # STATIONARY SPATIAL DIAGNOSTICS: anomalies, quintiles, daily classes.
     # task = "stationary_spatial"
@@ -609,7 +648,7 @@ def main():
         "DATA/GRIB/sensible_1979-1989_hourly.grib",
         "DATA/GRIB/latent_1979-1989_hourly.grib",
     )
-    hourly_end_year = None
+    hourly_end_year = None  # optional period end for hourly diagnostics, A/B and C/F
     hourly_first_date = None
     hourly_last_date = None
     hourly_modes = ("daily_mean4", "hourly_4", "hourly_8", "hourly_12", "hourly_24")
@@ -702,12 +741,13 @@ def main():
     components_progress = True
 
     # --------------------------------------------------------------------------
-    # COEFFICIENTS: estimate daily NP/SP drift and diffusion coefficients.
+    # COEFFICIENTS: estimate NP/SP drift and diffusion from daily or annual hourly inputs.
     # task = "coefficients"
     run_1d = False
     run_2d = True
     diagnostic_only = False
     diagnostic_days = 7
+    # Annual hourly NPY inputs are discovered automatically for the selected dates.
     coefficient_first_date = None  # hourly only; e.g. "1979-01-01"
     coefficient_last_date = None   # inclusive day, e.g. "1979-01-07"
     chunk_transitions = 7
@@ -766,9 +806,14 @@ def main():
     fp2d_solver_rate_tolerance = 1e-10
     fp2d_solver_negative_tolerance = 1e-12
     # --------------------------------------------------------------------------
-    # task = "derived_cf"
-    correlation_window = 14
-    mean_width = 7
+    task = "derived_cf"
+    correlation_window = 14  # days: C; also the default physical hourly window
+    mean_width = 7  # days: F/FS; also the default physical hourly window
+    cf_correlation_hours = None  # hourly override; None = correlation_window * 24
+    cf_mean_hours = None  # hourly override; None = mean_width * 24
+    cf_first_hour = None  # inclusive period-relative A/B endpoint; None = available start
+    cf_last_hour = None  # exclusive period-relative A/B endpoint; None = available end
+    cf_resume = True  # False with overwrite=True explicitly rebuilds verified outputs
     # --------------------------------------------------------------------------
     # task = "eigenvalues"
     save_counts = False
@@ -835,7 +880,7 @@ def main():
     copula_quintile_hybrid_reference = (1979, 2026)
 
     # --------------------------------------------------------------------------
-    task = "grib"
+    # task = "grib"
     grib_files = (
         Path(files_path_prefix) / "DATA" / "GRIB" / "sensible_hourly_2019-2026.grib",
         Path(files_path_prefix) / "DATA" / "GRIB" / "latent_hourly_2019-2026.grib",
@@ -855,7 +900,6 @@ def main():
     grib_sum_dtype = "float64"
     grib_derive_flux = False
     grib_overwrite = False
-    samples_per_day = 24  # 1 = grouped (old workflow), 24 = hourly (no grouping)
     # --------------------------------------------------------------------------
     # task = "grib-check"
     grib_check_old = "DATA/Fluxes/Sensible_1979-1989_grouped_old.npy"
@@ -878,23 +922,9 @@ def main():
     extract_1d_features_overwrite = False
     # ==========================================================================
     # SHARED SETTINGS: preserved from the current GitHub entrypoint.
-    end_year = start_year + 10
-    if start_year == 2019:
-        end_year = 2026
-    elif start_year == 19792026:
-        start_year = 1979
-        end_year = 2026
-    names = ("sensible", "latent")
-    periods = PERIODS
-    coefficient_methods = "sp"
-    method = "sp"
-    n_bins = 144
-    n_bins_2d = 12
-    n_components = 3
-    n_init = 10
-    dt = 1.0 / samples_per_day  # time unit: days
-    overwrite = samples_per_day == 1  # preserve daily default; hourly resumes
-    spectral_variables = ("Flux", "SST", "Pressure")
+    if samples_per_day == 24 and task in ("coefficients", "derived_cf") and hourly_end_year is not None:
+        end_year = hourly_end_year  # match the period label of the collected A/B files
+
 
     mask = (load_water_mask(read_ocean_mask(files_path_prefix))
             if task in ("coefficients", "bridge_coefficients", "derived_cf", "mean_year", "trends", "components",

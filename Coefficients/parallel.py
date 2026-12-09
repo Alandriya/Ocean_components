@@ -58,6 +58,105 @@ def split_transition_ranges(n_observations: int, workers: int) -> tuple[tuple[in
     return tuple(ranges)
 
 
+def _source_paths(source):
+    """Normalize a single NPY path or an ordered sequence of input paths."""
+    paths = (source,) if isinstance(source, (str, Path)) else tuple(source)
+    if not paths:
+        raise ValueError("An input series must contain at least one NPY file")
+    paths = tuple(str(Path(path).resolve()) for path in paths)
+    if len(set(paths)) != len(paths):
+        raise ValueError(f"Duplicate NPY paths in one input series: {paths}")
+    for path in paths:
+        if not Path(path).is_file():
+            raise FileNotFoundError(f"Missing input NPY: {path}")
+    return paths
+
+
+class _SegmentedSeries:
+    """Read-only time-first views across chronological NPY memory maps.
+
+    Full arrays are never concatenated. Slicing within one file returns a view;
+    slicing across files materializes only the explicitly requested observations.
+    ``view`` trims the virtual series without reading any coefficient input data.
+    """
+
+    def __init__(self, arrays):
+        """Store nonempty, spatially compatible time-first array views."""
+        self.arrays = tuple(arrays)
+        if not self.arrays or any(len(a) == 0 for a in self.arrays):
+            raise ValueError("Empty segmented input series")
+        grid = self.arrays[0].shape[1:]
+        if any(a.ndim != 3 or a.shape[1:] != grid for a in self.arrays):
+            raise ValueError("Hourly input spatial shapes differ across files")
+        self.offsets = tuple(map(int, np.cumsum([0] + [len(a) for a in self.arrays])))
+        self.boundaries = self.offsets[1:-1]
+        self.shape = (self.offsets[-1], *grid)
+
+    def __len__(self):
+        """Return the number of available observations."""
+        return self.shape[0]
+
+    def _parts(self, lo, hi):
+        """Return array views for the half-open observation interval."""
+        return [a[max(0, lo - start):min(len(a), hi - start)]
+                for a, start, stop in zip(self.arrays, self.offsets[:-1], self.offsets[1:])
+                if start < hi and lo < stop]
+
+    def view(self, lo, hi):
+        """Trim the series without concatenating the selected observations."""
+        return _SegmentedSeries(self._parts(lo, hi))
+
+    def __getitem__(self, key):
+        """Read a contiguous time slice, copying only when it crosses a boundary."""
+        if not isinstance(key, slice) or key.step not in (None, 1):
+            raise TypeError("Segmented inputs support contiguous time slices only")
+        lo, hi, _ = key.indices(len(self))
+        if lo >= hi:
+            return self.arrays[0][:0]
+        parts = self._parts(lo, hi)
+        return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+
+
+def _open_series(source, source_slice=None):
+    """Map the input files and optionally select a virtual observation range."""
+    paths = _source_paths(source)
+    arrays = [coerce_series(np.load(path, mmap_mode="r", allow_pickle=False)) for path in paths]
+    if len(arrays) == 1:
+        series = arrays[0]
+        return series if source_slice is None else series[slice(*source_slice)]
+    series = _SegmentedSeries(arrays)
+    return series if source_slice is None else series.view(*source_slice)
+
+
+def _transition_blocks(first, stop, *series):
+    """Isolate each cross-file transition; keep all other blocks as mapped views."""
+    cuts = {first, stop}
+    for values in series:
+        for boundary in getattr(values, "boundaries", ()):
+            if first <= boundary < stop:
+                cuts.update((boundary, boundary + 1))
+    ordered = sorted(cuts)
+    return zip(ordered[:-1], ordered[1:])
+
+
+def _hourly_timestamps(root, source):
+    """Validate file sizes, hourly sidecars and chronological boundary continuity."""
+    from Data_processing.io import read_field_timestamps
+
+    timestamps = []
+    for path in _source_paths(source):
+        stamps = read_field_timestamps(root, path)
+        values = coerce_series(np.load(path, mmap_mode="r", allow_pickle=False))
+        if len(values) != len(stamps):
+            raise ValueError(f"Hourly data/timestamp length mismatch: {path}")
+        del values
+        if timestamps and stamps[0] != timestamps[-1][-1] + np.timedelta64(1, "h"):
+            raise ValueError(f"Hourly gap or overlap before {path}: "
+                             f"{timestamps[-1][-1]} -> {stamps[0]}")
+        timestamps.append(stamps)
+    return np.concatenate(timestamps) if len(timestamps) > 1 else timestamps[0]
+
+
 def _worker(job: dict) -> tuple[int, int]:
     """Estimate one disjoint block after mapping both original input files.
 
@@ -73,20 +172,11 @@ def _worker(job: dict) -> tuple[int, int]:
     """
     from Coefficients.runner import run_decade_coefficients
 
-    a = coerce_series(np.load(job["files"][0], mmap_mode="r", allow_pickle=False))
-    b = coerce_series(np.load(job["files"][1], mmap_mode="r", allow_pickle=False))
-    if job.get("source_slice") is not None:
-        lo, hi = job["source_slice"]
-        a, b = a[lo:hi], b[lo:hi]
+    a, b = (_open_series(source, job.get("source_slice")) for source in job["files"])
     first, stop = job["transitions"]
     if a.shape != b.shape or len(a) != job["observations"]:
         raise ValueError("The two input arrays do not have matching dimensions")
 
-    settings = dict(job["settings"])
-    settings["array1"] = a[first - 1:stop]
-    settings["array2"] = b[first - 1:stop]
-    settings["start_index"] += first - 1
-    settings["compute_cf"] = False
     # Control BLAS threading inside each process to avoid CPU oversubscription.
     try:
         from threadpoolctl import threadpool_limits
@@ -94,7 +184,13 @@ def _worker(job: dict) -> tuple[int, int]:
     except ImportError:
         limiter = nullcontext()
     with limiter:
-        run_decade_coefficients(**settings)
+        for begin, end in _transition_blocks(first, stop, a, b):
+            settings = dict(job["settings"])
+            settings["array1"] = a[begin - 1:end]
+            settings["array2"] = b[begin - 1:end]
+            settings["start_index"] += begin - 1
+            settings["compute_cf"] = False
+            run_decade_coefficients(**settings)
     return first, stop
 
 
@@ -141,9 +237,8 @@ def _unique_scalar_inputs(names, files):
     for name, filename in zip(names, files):
         if not isinstance(name, str) or not name or any(ch in name for ch in "/\\"):
             raise ValueError(f"Invalid scalar variable name: {name!r}")
-        path = Path(filename).resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"Missing scalar input {name!r}: {path}")
+        paths = _source_paths(filename)
+        path = paths[0] if len(paths) == 1 else paths
         if name in unique and unique[name] != path:
             raise ValueError(f"Variable {name!r} supplied with different source files")
         unique[name] = path
@@ -160,11 +255,10 @@ def _scalar_worker_impl(job):
     from Coefficients.semiparametric import count_semi_1d_AB
     from Coefficients.runner import _daily_file_complete
 
-    filename = Path(job["file"])
-    values = coerce_series(np.load(filename, mmap_mode="r", allow_pickle=False))
-    if job.get("source_slice") is not None:
-        lo, hi = job["source_slice"]
-        values = values[lo:hi]
+    filename = job["file"]
+    values = _open_series(filename, job.get("source_slice"))
+    paths = _source_paths(filename)
+    source_label = Path(paths[0]).name if len(paths) == 1 else f"{len(paths)} annual files"
     first, stop = job["transitions"]  # coefficient transitions in [first, stop)
     if not 1 <= first < stop <= len(values):
         raise ValueError(f"Invalid scalar transition range {first}:{stop} for {filename}")
@@ -180,7 +274,7 @@ def _scalar_worker_impl(job):
     pid = os.getpid()
     tag = job.get("job_tag", job["name"])
     prefix = f"[1D][pid={pid}][{tag}]"
-    print(f"{prefix} INPUT {filename.name}; shape={tuple(values.shape)}; "
+    print(f"{prefix} INPUT {source_label}; shape={tuple(values.shape)}; "
           f"bins={job['n_bins']}; methods={','.join(job['methods'])}; "
           f"labels={job['start_index'] + first}..{job['start_index'] + stop - 1}; "
           f"chunks={chunks}", flush=True)
@@ -318,9 +412,7 @@ def _run_scalar_period(
           f"requested workers={parallel_workers}; "
           f"chunk transitions={chunk_transitions}", flush=True)
     for name, filename in inputs.items():
-        series = coerce_series(np.load(filename, mmap_mode="r", allow_pickle=False))
-        if source_slice is not None:
-            series = series[slice(*source_slice)]
+        series = _open_series(filename, source_slice)
         n_obs = int(len(series))
         first_label = start_index + 1
         last_label = start_index + n_obs - 1
@@ -353,7 +445,7 @@ def _run_scalar_period(
                       f"methods={','.join(needed)}", flush=True)
                 jobs.append(dict(
                     job_tag=tag, log_every_chunks=3,
-                    name=name, file=str(filename), root=str(root), period=period,
+                    name=name, file=filename, root=str(root), period=period,
                     transitions=(first, stop), methods=tuple(needed),
                     start_index=start_index, n_bins=n_bins, mask=np.asarray(mask)
                     if mask is not None else None,
@@ -452,8 +544,10 @@ def run_parallel_period(
     ----------
     files_path_prefix : str or Path
         Root for source arrays and coefficient outputs.
-    source_files : sequence of two paths
-        Existing NPY input files corresponding to ``names``.
+    source_files : sequence of paths or sequences of paths
+        Existing NPY input files corresponding to ``names``. Hourly inputs may
+        supply chronological annual paths per variable; daily inputs remain
+        single-file series.
     mask : ndarray
         Ocean mask broadcast over the spatial grid.
     names : tuple of str
@@ -497,21 +591,18 @@ def run_parallel_period(
     methods = normalize_methods(methods)
     if samples_per_day not in (1, 24):
         raise ValueError("samples_per_day must be 1 or 24")
+    source_files = tuple(source_files)
+    if samples_per_day == 1 and any(not isinstance(source, (str, Path)) for source in source_files):
+        raise ValueError("Daily coefficient inputs require one NPY path per variable")
     dt = 1.0 / samples_per_day if dt is None else float(dt)
     source_slice = None
     if samples_per_day == 24:
-        from Data_processing.io import read_field_timestamps
         if not np.isclose(dt, 1.0 / 24):
             raise ValueError("Hourly dt must be 1/24 days")
-        timestamps = [read_field_timestamps(files_path_prefix, p) for p in source_files]
+        timestamps = [_hourly_timestamps(files_path_prefix, source) for source in source_files]
         if not timestamps or any(not np.array_equal(timestamps[0], t) for t in timestamps[1:]):
             raise ValueError("Hourly coefficient inputs must have identical timestamps")
         dates = timestamps[0]
-        for path in source_files:
-            values = coerce_series(np.load(path, mmap_mode="r", allow_pickle=False))
-            if len(values) != len(dates):
-                raise ValueError(f"Hourly data/timestamp length mismatch: {path}")
-            del values
         left = dates[0] if first_date is None else np.datetime64(first_date, "D").astype("datetime64[h]")
         right = dates[-1] + np.timedelta64(1, "h") if last_date is None else (np.datetime64(last_date, "D") + np.timedelta64(1, "D")).astype("datetime64[h]")
         if left < dates[0] or right > dates[-1] + np.timedelta64(1, "h") or right <= left:
@@ -519,6 +610,9 @@ def run_parallel_period(
         lo, hi = map(int, np.searchsorted(dates, [left, right]))
         # Include the preceding observation when available so the first selected
         # endpoint receives its proper one-hour increment.
+        if lo == 0:
+            print(f"Hourly coefficients: no preceding observation for {dates[0]}; "
+                  "the first input hour has no increment.", flush=True)
         lo = max(0, lo - 1)
         if hi - lo < 2:
             raise ValueError("At least two hourly observations are required")
@@ -555,12 +649,10 @@ def run_parallel_period(
         )
         return {**scalar, **bivariate}
     root = Path(files_path_prefix).resolve()
-    files = tuple(str(Path(path).resolve()) for path in source_files)
-    if len(files) != 2 or not all(Path(f).is_file() for f in files):
-        raise FileNotFoundError("Two existing input .npy files are required")
-    a, b = (coerce_series(np.load(path, mmap_mode="r", allow_pickle=False)) for path in files)
-    if source_slice is not None:
-        a, b = a[slice(*source_slice)], b[slice(*source_slice)]
+    files = tuple(_source_paths(source) for source in source_files)
+    if len(files) != 2:
+        raise ValueError("Two existing input NPY series are required")
+    a, b = (_open_series(source, source_slice) for source in files)
     if a.shape != b.shape or len(a) < 2:
         raise ValueError("Both time series must have the same shape and >=2 observations")
     if not run_1d and not run_2d:
