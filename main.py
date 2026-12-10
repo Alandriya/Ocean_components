@@ -575,6 +575,7 @@ def run_selected_task(task, **settings):
             samples_per_day=samples_per_day,
             period_label=f"{start_year}-{end_year}" if samples_per_day == 24 else "1979-2026",
             chunk_days=int(settings.get("extract_1d_chunk_days", 64)),
+            include_patches=settings.get("extract_1d_include_patches"),
             overwrite=bool(settings.get("extract_1d_overwrite", False)),
             dry_run=bool(settings.get("extract_1d_dry_run", False)),
         )
@@ -608,15 +609,15 @@ def run_selected_task(task, **settings):
 def main():
     """Configure numerical workflows and run the selected task."""
     files_path_prefix = SHARED_DATA_PREFIX
-    start_year = 2026  # default: full period; 1979 for the first decade
+    start_year = 19792026  # default: full period; 1979 for the first decade
     end_year = start_year + 10
     if start_year == 2019:
         end_year = 2026
+    elif start_year == 2026:
+        end_year = 2027
     elif start_year == 19792026:
         start_year = 1979
         end_year = 2026
-    elif start_year == 2026:
-        end_year = 2027
 
     names = ("sensible", "latent")
     periods = PERIODS
@@ -648,7 +649,7 @@ def main():
         "DATA/GRIB/sensible_1979-1989_hourly.grib",
         "DATA/GRIB/latent_1979-1989_hourly.grib",
     )
-    hourly_end_year = None  # optional period end for hourly diagnostics, A/B and C/F
+    hourly_end_year = 2027  # optional period end for hourly diagnostics, A/B and C/F
     hourly_first_date = None
     hourly_last_date = None
     hourly_modes = ("daily_mean4", "hourly_4", "hourly_8", "hourly_12", "hourly_24")
@@ -806,7 +807,7 @@ def main():
     fp2d_solver_rate_tolerance = 1e-10
     fp2d_solver_negative_tolerance = 1e-12
     # --------------------------------------------------------------------------
-    task = "derived_cf"
+    # task = "derived_cf"
     correlation_window = 14  # days: C; also the default physical hourly window
     mean_width = 7  # days: F/FS; also the default physical hourly window
     cf_correlation_hours = None  # hourly override; None = correlation_window * 24
@@ -914,16 +915,17 @@ def main():
     extract_1d_points_file = None  # Use Forecast_1d/points.json by default.
     extract_1d_output_dir = None  # Use DATA_ROOT/DATA/Forecast_1d/ by default.
     extract_1d_chunk_days = 64
-    extract_1d_overwrite = False  # Never replace an existing dataset by default.
-    extract_1d_dry_run = False  # Set True to validate inputs without writing.
+    extract_1d_include_patches = False
+    extract_1d_overwrite = False
+    extract_1d_dry_run = False
 
-    # task = "extract_1d_features"
+    task = "extract_1d_features"
     forecast_feature_set = "all" if samples_per_day == 1 else "flux"  # flux / era5 / all
     extract_1d_features_overwrite = False
     # ==========================================================================
     # SHARED SETTINGS: preserved from the current GitHub entrypoint.
-    if samples_per_day == 24 and task in ("coefficients", "derived_cf") and hourly_end_year is not None:
-        end_year = hourly_end_year  # match the period label of the collected A/B files
+    if samples_per_day == 24 and task in ("coefficients", "derived_cf", "extract_1d_series", "extract_1d_features") and hourly_end_year is not None:
+        end_year = hourly_end_year  # half-open hourly period
 
 
     mask = (load_water_mask(read_ocean_mask(files_path_prefix))

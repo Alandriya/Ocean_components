@@ -112,7 +112,7 @@ def hourly_field_paths(root, name, start_year, end_year, *, first_date=None, las
     return tuple(paths)
 
 
-def read_field_timestamps(root, path, *, samples_per_day=24):
+def read_field_timestamps(root, path, *, samples_per_day=24, return_metadata=False):
     """Read the actual timestamp index of a converted hourly array; never infer it."""
     if samples_per_day != 24:
         raise ValueError("Explicit hourly metadata is required here")
@@ -140,10 +140,10 @@ def read_field_timestamps(root, path, *, samples_per_day=24):
                 not np.allclose(lat, expected_lat, atol=1e-5, rtol=0) or
                 not np.allclose((lon - expected_lon + 180) % 360 - 180, 0, atol=1e-5, rtol=0)):
             raise ValueError(f"Hourly grid does not match project mask: {meta}")
-        matches.append(raw)
+        matches.append((raw, report))
     if len(matches) != 1:
         raise ValueError(f"Expected one hourly metadata manifest for {path.name}, got {len(matches)}")
-    return matches[0]
+    return matches[0] if return_metadata else matches[0][0]
 
 
 def load_field(files_path_prefix, name, start_year, end_year, spatial_shape=GRID_SHAPE, *, samples_per_day=1):

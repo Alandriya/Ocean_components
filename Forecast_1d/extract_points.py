@@ -197,12 +197,15 @@ def _rename_with_retry(source: Path, destination: Path, *, attempts: int = 6):
 
 def extract(data_root: Path, points_file: Path, destination: Path, *,
             chunk_days: int = 64, overwrite: bool = False, dry_run: bool = False,
-            samples_per_day: int = 1, period_label: str = PERIOD):
+            samples_per_day: int = 1, period_label: str = PERIOD,
+            include_patches: bool | None = None):
     """Extract the requested extract points data using the supplied inputs."""
     root = Path(data_root).expanduser()
     destination = Path(destination).expanduser()
     if samples_per_day not in (1, 24):
         raise ValueError('samples_per_day must be 1 or 24')
+    if include_patches is None:
+        include_patches = samples_per_day == 1
     if samples_per_day == 24 and not destination.name.endswith('_hourly'):
         raise ValueError('Hourly point dataset destination must end with _hourly')
     if not root.is_dir():
@@ -215,17 +218,61 @@ def extract(data_root: Path, points_file: Path, destination: Path, *,
     inputs = {}
     lengths = {}
     hourly_dates = {}
+    if samples_per_day == 24:
+        from Data_processing.io import hourly_field_paths, read_field_timestamps
+        start_year, end_year = map(int, period_label.split('-'))
+        if end_year <= start_year:
+            raise ValueError('Hourly period must be a half-open YYYY-YYYY interval')
+        period_start = np.datetime64(f'{start_year:04d}-01-01', 'h')
+        period_end = np.datetime64(f'{end_year:04d}-01-01', 'h')
     for channel in CHANNEL_NAMES:
-        path = _source_path(root, channel, period_label=period_label, samples_per_day=samples_per_day)
-        data, layout, length = _inspect_source(path)
-        inputs[channel] = (path, data, layout)
-        lengths[channel] = length
+        paths = (hourly_field_paths(root, channel, start_year, end_year)
+                 if samples_per_day == 24 else
+                 (_source_path(root, channel, period_label=period_label),))
+        inputs[channel] = []
+        segments = []
+        for i, path in enumerate(paths):
+            data, layout, length = _inspect_source(path)
+            try:
+                entry = {'path': str(path), 'layout': layout, 'dtype': str(data.dtype),
+                         'size_bytes': path.stat().st_size, 'length': length, 'scale': 1.0}
+                if samples_per_day == 24:
+                    timestamps, report = read_field_timestamps(root, path, return_metadata=True)
+                    if len(timestamps) != length:
+                        raise ValueError(f'{path}: timestamp/array length mismatch')
+                    if len(paths) > 1:
+                        year = start_year + i
+                        if (timestamps[0] != np.datetime64(f'{year:04d}-01-01', 'h') or
+                                timestamps[-1] >= np.datetime64(f'{year+1:04d}-01-01', 'h')):
+                            raise ValueError(f'{path}: timestamps outside its annual interval')
+                    segments.append(timestamps)
+                    key = {'sensible': 'avg_ishf', 'latent': 'avg_slhtf'}[channel]
+                    variable = report['variables'][key]
+                    units = variable.get('output_units')
+                    unit = str(units).replace(' ', '').replace('**', '').replace('^', '')
+                    if unit in ('Wm-2', 'W/m2'):
+                        pass
+                    elif (unit in ('Jm-2', 'J/m2') and
+                          str(variable.get('step_type', '')).lower() in ('accum', 'accumulation')):
+                        # The hourly GRIB converter validates one-hour accumulation intervals.
+                        entry['scale'] = 1.0 / 3600.0
+                    else:
+                        raise ValueError(f'{path}: unknown hourly flux units {units!r}')
+                    entry.update(first_timestamp=str(timestamps[0]),
+                                 last_timestamp=str(timestamps[-1]),
+                                 source_units=units, output_units='W m-2')
+                inputs[channel].append(entry)
+                print(f'[source] {channel}: {path} shape={data.shape}, layout={layout}, dtype={data.dtype}', flush=True)
+            finally:
+                data._mmap.close()
+        lengths[channel] = sum(entry['length'] for entry in inputs[channel])
         if samples_per_day == 24:
-            from Data_processing.io import read_field_timestamps
-            hourly_dates[channel] = read_field_timestamps(root, path)
-            if len(hourly_dates[channel]) != length:
-                raise ValueError(f'{path}: timestamp/array length mismatch')
-        print(f'[source] {channel}: {path} shape={data.shape}, layout={layout}, dtype={data.dtype}', flush=True)
+            timestamps = np.concatenate(segments)
+            if (timestamps[0] != period_start or timestamps[-1] >= period_end or
+                    timestamps[-1] < np.datetime64(f'{end_year-1:04d}-01-01', 'h') or
+                    np.any(np.diff(timestamps) != np.timedelta64(1, 'h'))):
+                raise ValueError(f'{channel}: missing/overlapping hours or incomplete requested period')
+            hourly_dates[channel] = timestamps
     if lengths['sensible'] != lengths['latent']:
         raise ValueError(f'Sensible/latent dates do not align: {lengths}')
     n_time = lengths['sensible']
@@ -239,11 +286,16 @@ def extract(data_root: Path, points_file: Path, destination: Path, *,
             raise ValueError(f'Period {PERIOD} input includes days after 2026: last={last_date}')
         dates = np.datetime64(BASE_DATE.isoformat(), 'D') + np.arange(n_time, dtype='timedelta64[D]')
     first_date, last_date = str(dates[0]), str(dates[-1])
-    unique, inverse = _unique_pixels(points)
-    bytes_est = n_time * len(points) * len(CHANNEL_NAMES) * PATCH_WIDTH**2 * 4
+    if include_patches:
+        unique, inverse = _unique_pixels(points)
+    else:
+        unique = np.asarray([int(p['grid_y']) * GRID[1] + int(p['grid_x']) for p in points])
+    bytes_est = n_time * len(points) * len(CHANNEL_NAMES) * 4
+    if include_patches:
+        bytes_est *= 1 + PATCH_WIDTH**2 + 2 * len(STAT_WIDTHS)
     print(f'[preflight] {n_time} observations, {first_date}..{last_date}; points={len(points)}, '
-          f'water_21x21=OK; patches={PATCH_WIDTH}x{PATCH_WIDTH}; '
-          f'~{bytes_est / 2**20:.1f} MiB main array; output={destination}', flush=True)
+          f'water_21x21=OK; include_patches={include_patches}; '
+          f'~{bytes_est / 2**20:.1f} MiB output arrays; output={destination}', flush=True)
     if destination.exists() and not overwrite:
         raise FileExistsError(f'Output already exists: {destination}. Use --overwrite explicitly to rebuild.')
     if dry_run:
@@ -269,33 +321,53 @@ def extract(data_root: Path, points_file: Path, destination: Path, *,
             return array
 
         try:
-            patches = create_writer('patches_15x15.npy', shape)
             centers = create_writer('centers.npy', (n_time, len(points), len(CHANNEL_NAMES)))
-            means = {n: create_writer(f'mean_{n}x{n}.npy', centers.shape)
-                     for n in STAT_WIDTHS}
-            stds = {n: create_writer(f'std_{n}x{n}.npy', centers.shape)
-                    for n in STAT_WIDTHS}
+            if include_patches:
+                patches = create_writer('patches_15x15.npy', shape)
+                means = {n: create_writer(f'mean_{n}x{n}.npy', centers.shape)
+                         for n in STAT_WIDTHS}
+                stds = {n: create_writer(f'std_{n}x{n}.npy', centers.shape)
+                        for n in STAT_WIDTHS}
             valid_centers = np.zeros((len(points),len(CHANNEL_NAMES)),dtype=np.int64)
             valid_patch = np.zeros((len(points),len(CHANNEL_NAMES)),dtype=np.int64)
-            for begin in range(0, n_time, chunk_days):
-                end = min(begin + chunk_days, n_time)
-                for c, channel in enumerate(CHANNEL_NAMES):
-                    _, data, layout = inputs[channel]
-                    selected = _read_unique_pixels(data, layout, begin, end, unique)
-                    local = selected[:, inverse].reshape(end-begin, len(points), PATCH_WIDTH, PATCH_WIDTH)
-                    patches[begin:end, :, c] = local
-                    central = local[..., PATCH_WIDTH//2, PATCH_WIDTH//2]
-                    centers[begin:end, :, c] = central
-                    valid_centers[:,c] += np.isfinite(central).sum(axis=0)
-                    valid_patch[:,c] += np.isfinite(local).sum(axis=(0,2,3))
-                    for w in STAT_WIDTHS:
-                        offset = (PATCH_WIDTH-w)//2
-                        selected_patch = local[..., offset:offset+w, offset:offset+w]
-                        avg, sd = _nanmean_std(selected_patch)
-                        means[w][begin:end, :, c] = avg
-                        stds[w][begin:end, :, c] = sd
-                if begin == 0 or end == n_time or end % (chunk_days*20) == 0:
-                    print(f'[extract] observations {end}/{n_time} ({100*end/n_time:.1f}%)', flush=True)
+            for c, channel in enumerate(CHANNEL_NAMES):
+                offset = 0
+                for entry in inputs[channel]:
+                    path = Path(entry['path'])
+                    length = entry['length']
+                    data = np.load(path, mmap_mode='r', allow_pickle=False)
+                    try:
+                        for begin in range(0, length, chunk_days):
+                            end = min(begin + chunk_days, length)
+                            dest = slice(offset + begin, offset + end)
+                            selected = _read_unique_pixels(data, entry['layout'], begin, end, unique)
+                            if entry['scale'] != 1.0:
+                                selected = selected * np.float32(entry['scale'])
+                            if include_patches:
+                                local = selected[:, inverse].reshape(end-begin, len(points), PATCH_WIDTH, PATCH_WIDTH)
+                                patches[dest, :, c] = local
+                                central = local[..., PATCH_WIDTH//2, PATCH_WIDTH//2]
+                                valid_patch[:,c] += np.isfinite(local).sum(axis=(0,2,3))
+                                for w in STAT_WIDTHS:
+                                    margin = (PATCH_WIDTH-w)//2
+                                    selected_patch = local[..., margin:margin+w, margin:margin+w]
+                                    avg, sd = _nanmean_std(selected_patch)
+                                    means[w][dest, :, c] = avg
+                                    stds[w][dest, :, c] = sd
+                            else:
+                                central = selected
+                            finite = np.isfinite(central)
+                            if samples_per_day == 24 and not finite.all():
+                                ti, pi = np.argwhere(~finite)[0]
+                                raise ValueError(f'{channel}: nonfinite center at {dates[offset+begin+ti]}, {points[pi]["id"]}')
+                            centers[dest, :, c] = central
+                            valid_centers[:,c] += finite.sum(axis=0)
+                    finally:
+                        data._mmap.close()
+                    offset += length
+                    for writer in writers:
+                        writer.flush()
+                    print(f'[extract] {channel} {path.name}: {offset}/{n_time} observations', flush=True)
         finally:
             # Even if the loop fails, release every writable mapping before
             # Windows attempts to delete or rename the temporary directory.
@@ -303,8 +375,9 @@ def extract(data_root: Path, points_file: Path, destination: Path, *,
             writers.clear()
 
         np.save(staging/'dates.npy', dates, allow_pickle=False)
-        np.save(staging/'patch_mask_15x15.npy',
-                np.ones((len(points), PATCH_WIDTH, PATCH_WIDTH), dtype=np.uint8), allow_pickle=False)
+        if include_patches:
+            np.save(staging/'patch_mask_15x15.npy',
+                    np.ones((len(points), PATCH_WIDTH, PATCH_WIDTH), dtype=np.uint8), allow_pickle=False)
         _write_points_csv(staging/'points.csv', points)
         shutil.copyfile(points_file, staging/'points.json')
         metadata = {
@@ -324,8 +397,8 @@ def extract(data_root: Path, points_file: Path, destination: Path, *,
             'stats_windows': list(STAT_WIDTHS),
             'mask': {'path':str(mask_path), 'sha256':mask_sha256, 'semantics':'1=water, 0=land',
                      'water_21x21_verified':True},
-            'sources': {channel:{'path':str(inputs[channel][0]), 'layout':inputs[channel][2],
-                        'dtype':str(inputs[channel][1].dtype), 'size_bytes':inputs[channel][0].stat().st_size}
+            'sources': {channel: (inputs[channel] if samples_per_day == 24 else
+                                  {key: inputs[channel][0][key] for key in ('path', 'layout', 'dtype', 'size_bytes')})
                         for channel in CHANNEL_NAMES},
             'finite_fraction_centers': (valid_centers/n_time).tolist(),
             'finite_fraction_patches_15x15':(valid_patch/(n_time*PATCH_WIDTH**2)).tolist(),
@@ -336,6 +409,16 @@ def extract(data_root: Path, points_file: Path, destination: Path, *,
                       'points.csv','points.json', 'manifest.json'] +
                      [f'{kind}_{w}x{w}.npy' for kind in ('mean','std') for w in STAT_WIDTHS],
         }
+        metadata['include_patches'] = include_patches
+        if not include_patches:
+            metadata['shapes'].pop('patches_15x15.npy')
+            metadata['shapes'].pop('patch_mask_15x15.npy')
+            metadata['stats_windows'] = []
+            metadata.pop('finite_fraction_patches_15x15')
+            metadata['files'] = ['centers.npy', 'dates.npy', 'points.csv', 'points.json', 'manifest.json']
+        if samples_per_day == 24:
+            metadata['value_units'] = {'sensible': 'W m-2', 'latent': 'W m-2'}
+            metadata['value_processing'] = 'Hourly flux in W m-2; native one-hour J m-2 divided by 3600; no averaging/filling'
         (staging/'manifest.json').write_text(json.dumps(metadata, ensure_ascii=False, indent=2)+'\n',encoding='utf-8')
         publishing = True
         if destination.exists():
@@ -383,6 +466,7 @@ def main(argv=None):
     parser.add_argument('--chunk-days', type=int, default=64)
     parser.add_argument('--samples-per-day', type=int, choices=(1, 24), default=1)
     parser.add_argument('--period', default=PERIOD)
+    parser.add_argument('--include-patches', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--overwrite', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
@@ -399,7 +483,8 @@ def main(argv=None):
     destination = args.output or data_root / 'DATA' / 'Forecast_1d' / subdir
     extract(data_root, args.points, destination, chunk_days=args.chunk_days,
             overwrite=args.overwrite, dry_run=args.dry_run,
-            samples_per_day=args.samples_per_day, period_label=args.period)
+            samples_per_day=args.samples_per_day, period_label=args.period,
+            include_patches=args.include_patches)
 
 
 if __name__ == '__main__':

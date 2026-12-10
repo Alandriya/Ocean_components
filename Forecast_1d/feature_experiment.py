@@ -19,7 +19,7 @@ from .feature_data import PointHistoryFeatures
 from Forecast_1d.models.baselines import calendar_index, fit_seasonal
 from .experiment import DEFAULT_HORIZON
 
-MODEL_NAMES = ("mlp", "tcn", "gru", "nbeats", "nhits", "tide")
+MODEL_NAMES = ("mlp", "tcn", "gru", "nbeats", "nhits", "patchtst", "dlinear", "tide")
 FEATURE_SETS = ("flux", "era5", "all")
 TARGET_MODES = ("anomaly", "raw")
 
