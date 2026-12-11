@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ..registry import LEVEL2
+from .advanced import CalendarProjection
 
 import torch
 from torch import nn
@@ -39,7 +40,7 @@ class MLPForecaster(nn.Module):
     """Flattened-history MLP with a direct multi-horizon output."""
 
     def __init__(self, input_length: int, horizon: int, hidden_sizes,
-                 dropout: float, input_channels: int = 2):
+                 dropout: float, input_channels: int = 2, calendar_channels: int = 0):
         """Initialize MLPForecaster with ``input_length``, ``horizon``, ``hidden_sizes``, ``dropout``, ``input_channels``."""
         super().__init__()
         layers = []
@@ -54,12 +55,14 @@ class MLPForecaster(nn.Module):
         layers.append(nn.Linear(width, horizon * 2))
         self.network = nn.Sequential(*layers)
         self.horizon = horizon
+        self.calendar_projection = CalendarProjection(calendar_channels)
 
-    def forward(self, x):
+    def forward(self, x, future_calendar=None):
         """Apply the MLPForecaster transformation to the input tensors."""
-        return self.network(x.reshape(x.shape[0], -1)).reshape(
+        forecast = self.network(x.reshape(x.shape[0], -1)).reshape(
             x.shape[0], self.horizon, 2
         )
+        return self.calendar_projection(forecast, future_calendar)
 
 
 class CausalConv1d(nn.Module):
@@ -101,7 +104,8 @@ class TCNForecaster(nn.Module):
     """Causal dilated TCN with a direct multi-horizon output head."""
 
     def __init__(self, horizon: int, channels: int, kernel_size: int,
-                 dilations, dropout: float, input_channels: int = 2):
+                 dilations, dropout: float, input_channels: int = 2,
+                 calendar_channels: int = 0):
         """Initialize TCNForecaster with ``horizon``, ``channels``, ``kernel_size``, ``dilations``, ``dropout``, ``input_channels``."""
         super().__init__()
         self.input_projection = nn.Conv1d(input_channels, channels, kernel_size=1)
@@ -111,20 +115,23 @@ class TCNForecaster(nn.Module):
         ])
         self.head = nn.Linear(channels, horizon * 2)
         self.horizon = horizon
+        self.calendar_projection = CalendarProjection(calendar_channels)
 
-    def forward(self, x):
+    def forward(self, x, future_calendar=None):
         # Input is [batch, time, channels].
         """Apply the TCNForecaster transformation to the input tensors."""
         y = self.input_projection(x.transpose(1, 2))
         y = self.blocks(y)
-        return self.head(y[:, :, -1]).reshape(x.shape[0], self.horizon, 2)
+        forecast = self.head(y[:, :, -1]).reshape(x.shape[0], self.horizon, 2)
+        return self.calendar_projection(forecast, future_calendar)
 
 
 class GRUForecaster(nn.Module):
     """Single-layer GRU followed by a direct multi-horizon output head."""
 
     def __init__(self, horizon: int, hidden_size: int, num_layers: int,
-                 dropout: float, input_channels: int = 2):
+                 dropout: float, input_channels: int = 2,
+                 calendar_channels: int = 0):
         """Initialize GRUForecaster with ``horizon``, ``hidden_size``, ``num_layers``, ``dropout``, ``input_channels``."""
         super().__init__()
         self.gru = nn.GRU(
@@ -136,35 +143,40 @@ class GRUForecaster(nn.Module):
         self.dropout = nn.Dropout(dropout)
         self.head = nn.Linear(hidden_size, horizon * 2)
         self.horizon = horizon
+        self.calendar_projection = CalendarProjection(calendar_channels)
 
-    def forward(self, x):
+    def forward(self, x, future_calendar=None):
         """Apply the GRUForecaster transformation to the input tensors."""
         sequence, _ = self.gru(x)
         last = self.dropout(sequence[:, -1])
-        return self.head(last).reshape(x.shape[0], self.horizon, 2)
+        forecast = self.head(last).reshape(x.shape[0], self.horizon, 2)
+        return self.calendar_projection(forecast, future_calendar)
 
 
 def build_model(name: str, input_length: int, horizon: int,
-                config: dict | None = None, input_channels: int = 2) -> nn.Module:
+                config: dict | None = None, input_channels: int = 2,
+                calendar_channels: int = 0) -> nn.Module:
     """Instantiate the model selected by its registered identifier and configuration."""
     config = config or default_config(name)
     if name in LEVEL2:
         from .advanced import advanced_model
-        return advanced_model(name, input_length, horizon, input_channels, config)
+        return advanced_model(name, input_length, horizon, input_channels, config,
+                              calendar_channels=calendar_channels)
     if name == "mlp":
         return MLPForecaster(
             input_length, horizon, config["hidden_sizes"], config["dropout"],
-            input_channels=input_channels
+            input_channels=input_channels, calendar_channels=calendar_channels
         )
     if name == "tcn":
         return TCNForecaster(
             horizon, config["channels"], config["kernel_size"],
             config["dilations"], config["dropout"],
-            input_channels=input_channels
+            input_channels=input_channels, calendar_channels=calendar_channels
         )
     if name == "gru":
         return GRUForecaster(
             horizon, config["hidden_size"], config["num_layers"],
-            config["dropout"], input_channels=input_channels
+            config["dropout"], input_channels=input_channels,
+            calendar_channels=calendar_channels
         )
     raise ValueError(f"Unknown neural model: {name}")

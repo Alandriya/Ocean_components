@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,75 @@ from .experiment import DEFAULT_HORIZON
 MODEL_NAMES = ("mlp", "tcn", "gru", "nbeats", "nhits", "patchtst", "dlinear", "tide")
 FEATURE_SETS = ("flux", "era5", "all")
 TARGET_MODES = ("anomaly", "raw")
+CALENDAR_FEATURE_NAMES = (
+    "hour_sin", "hour_cos",
+    "year_sin", "year_cos",
+    "year_sin2", "year_cos2",
+)
+
+
+def make_calendar_features(dates: np.ndarray) -> np.ndarray:
+    """Encode hour-of-day and annual phase as continuous cyclic covariates."""
+    dates = np.asarray(dates)
+    index = calendar_index(dates)
+    if dates.dtype == np.dtype("datetime64[h]"):
+        day_index = index // 24
+        hour = index % 24
+    else:
+        day_index = index
+        hour = np.zeros_like(day_index)
+    hour_phase = 2.0 * np.pi * hour / 24.0
+    year_position = day_index.astype(np.float64) + hour / 24.0
+    year_phase = 2.0 * np.pi * year_position / 366.0
+    return np.column_stack((
+        np.sin(hour_phase), np.cos(hour_phase),
+        np.sin(year_phase), np.cos(year_phase),
+        np.sin(2.0 * year_phase), np.cos(2.0 * year_phase),
+    )).astype(np.float32)
+
+
+def experiment_variant(target_mode: str, use_calendar_features: bool) -> str:
+    """Return a stable folder name for one target/calendar experiment variant."""
+    if target_mode not in TARGET_MODES:
+        raise ValueError(f"Unsupported target mode: {target_mode}")
+    return f"{target_mode}_{'calendar' if use_calendar_features else 'no_calendar'}"
+
+
+def prepare_experiment_bundle(directory, config: dict) -> Path:
+    """Create or validate the shared, self-contained experiment output directory."""
+    root = Path(directory).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    config_path = root / "experiment_config.json"
+    if config_path.exists():
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        mismatches = [key for key, value in config.items() if saved.get(key) != value]
+        if mismatches:
+            raise ValueError(
+                "Experiment bundle configuration mismatch for: " + ", ".join(mismatches)
+                + ". Use a new --experiment-dir for a different dataset or split."
+            )
+    else:
+        temp = config_path.with_name(config_path.name + f".{os.getpid()}.tmp")
+        temp.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8")
+        temp.replace(config_path)
+
+    manifest_path = root / "bundle_manifest.json"
+    if not manifest_path.exists():
+        manifest = {
+            "format_version": 1,
+            "config_file": "experiment_config.json",
+            "models_directory": "models",
+            "evaluations_directory": "evaluations",
+            "summary_files": ["summary.csv", "summary.json"],
+            "variants": ["anomaly_no_calendar", "raw_calendar", "anomaly_calendar"],
+            "note": "Archive this directory to preserve checkpoints, predictions, metrics and metadata.",
+        }
+        temp = manifest_path.with_name(manifest_path.name + f".{os.getpid()}.tmp")
+        temp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8")
+        temp.replace(manifest_path)
+    return root
 
 
 def features_dir(override=None, flux_dir=None) -> Path:
@@ -167,7 +237,8 @@ def torch_device(choice):
 class PointTransform:
     """Training-only climatology and separate x/y normalization per location."""
     def __init__(self, exp: FeatureExperiment, point_idx: int, feature_set: str,
-                 target_mode: str, climatology_radius: int):
+                 target_mode: str, climatology_radius: int,
+                 use_calendar_features: bool = False):
         """Initialize Point Transform with ``exp``, ``point_idx``, ``feature_set``, ``target_mode``, ``climatology_radius``."""
         self.exp = exp
         self.point_idx = int(point_idx)
@@ -181,6 +252,13 @@ class PointTransform:
             raise ValueError("Invalid feature orientation")
         self.mode = target_mode
         self.climatology_radius = climatology_radius
+        self.use_calendar_features = bool(use_calendar_features)
+        self.calendar_features = (
+            make_calendar_features(exp.features.dates) if self.use_calendar_features else None
+        )
+        self.input_feature_names = list(self.feature_names) + (
+            list(CALENDAR_FEATURE_NAMES) if self.use_calendar_features else []
+        )
         self.climatology = None
         self.doy = calendar_index(exp.features.dates)
         self.x_work = self.x_raw.copy()
@@ -207,6 +285,9 @@ class PointTransform:
         self.y_scale = np.where(self.y_scale < 1e-8, 1., self.y_scale)
         self.x_norm = ((self.x_work - self.x_mean) / self.x_scale).astype(np.float32)
         self.y_norm = ((self.y_work - self.y_mean) / self.y_scale).astype(np.float32)
+        if self.use_calendar_features:
+            # Calendar covariates are already bounded to [-1, 1]; do not standardize them.
+            self.x_norm = np.concatenate((self.x_norm, self.calendar_features), axis=1)
 
     def windows(self, origins: np.ndarray, in_len: int, out_len: int):
         """Construct history and target windows for the supplied forecast origins."""
@@ -216,6 +297,16 @@ class PointTransform:
         x_ind = origins[:, None] - np.arange(in_len-1, -1, -1, dtype=np.int64)[None, :]
         y_ind = origins[:, None] + np.arange(1, out_len+1, dtype=np.int64)[None, :]
         return self.x_norm[x_ind], self.y_norm[y_ind]
+
+    def future_calendar(self, origins: np.ndarray, out_len: int) -> np.ndarray | None:
+        """Return known calendar covariates for origin+1..origin+out_len."""
+        if not self.use_calendar_features:
+            return None
+        origins = np.asarray(origins, dtype=np.int64)
+        future = origins[:, None] + np.arange(1, out_len + 1, dtype=np.int64)[None, :]
+        if future.size == 0 or future.min() < 0 or future.max() >= self.exp.n_dates:
+            raise ValueError("Invalid future calendar indices")
+        return self.calendar_features[future]
 
     def unscale(self, normalized_predictions: np.ndarray, origins: np.ndarray):
         """Predictions: [n_origins,horizon,2], return original flux units."""
@@ -230,6 +321,9 @@ class PointTransform:
         """Return metadata describing the current dataset or experiment."""
         return {
             "feature_names": list(self.feature_names),
+            "input_feature_names": list(self.input_feature_names),
+            "calendar_features": self.use_calendar_features,
+            "calendar_feature_names": list(CALENDAR_FEATURE_NAMES) if self.use_calendar_features else [],
             "target_mode": self.mode,
             "climatology_radius": self.climatology_radius if self.mode == "anomaly" else None,
             "x_mean": self.x_mean.tolist(), "x_scale": self.x_scale.tolist(),
@@ -242,6 +336,12 @@ class PointTransform:
         for key in ("feature_names", "target_mode", "climatology_radius"):
             if saved[key] != a[key]:
                 raise ValueError(f"Transform mismatch: {key}")
+        if bool(saved.get("calendar_features", False)) != a["calendar_features"]:
+            raise ValueError("Transform mismatch: calendar_features")
+        if saved.get("calendar_feature_names", []) != a["calendar_feature_names"]:
+            raise ValueError("Transform mismatch: calendar_feature_names")
+        if saved.get("input_feature_names", list(self.feature_names)) != a["input_feature_names"]:
+            raise ValueError("Transform mismatch: input_feature_names")
         for key in ("x_mean", "x_scale", "y_mean", "y_scale"):
             if not np.allclose(saved[key], a[key], rtol=1e-8, atol=1e-8):
                 raise ValueError(f"Training-only normalization mismatch: {key}")

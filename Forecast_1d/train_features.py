@@ -17,7 +17,8 @@ import numpy as np
 
 from .feature_experiment import (FEATURE_SETS, MODEL_NAMES, TARGET_MODES,
                                   FeatureExperiment, PointTransform, base_folder,
-                                  save_json, set_seed, torch_device)
+                                  experiment_variant, prepare_experiment_bundle,
+                                  CALENDAR_FEATURE_NAMES, save_json, set_seed, torch_device)
 from .experiment import select_points
 
 
@@ -59,23 +60,28 @@ def build_parser():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", choices=("cpu", "cuda", "auto"), default="auto")
     p.add_argument("--amp", action="store_true", help="Enable CUDA BF16 autocast (A100)")
+    p.add_argument("--calendar-features", action="store_true",
+                   help="Append six cyclic calendar channels to history and decode known future calendar covariates")
+    p.add_argument("--experiment-dir", type=Path, default=None,
+                   help="Store all variants/models under one self-contained experiment bundle")
     p.add_argument("--overwrite", action="store_true")
     return p
 
 
-def _batched_score(model, x, y, device, size, amp):
-    """Compute batched score for train features from ``model``, ``x``, ``y``, ``device``, ``size``."""
+def _batched_score(model, x, y, device, size, amp, future_calendar=None):
+    """Compute batched validation MSE, optionally conditioning on known future calendar."""
     import torch
     model.eval()
     errors = 0.0
     n = 0
-    physical_sq_error = np.zeros(2, dtype=np.float64)
     with torch.inference_mode():
         for start in range(0, len(x), size):
             xb = torch.as_tensor(x[start:start+size]).to(device)
+            cb = (torch.as_tensor(future_calendar[start:start+size]).to(device)
+                  if future_calendar is not None else None)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
                                 enabled=amp and device.type == "cuda"):
-                pred = model(xb).float()
+                pred = (model(xb, cb) if cb is not None else model(xb)).float()
             yb = torch.as_tensor(y[start:start+size]).to(device)
             err = pred - yb
             errors += err.square().sum().item()
@@ -91,9 +97,11 @@ def train_one(exp, args, point_id, root):
 
     point_idx = exp.point_ids.index(point_id)
     tr = PointTransform(exp, point_idx, args.feature_set, args.target_mode,
-                        args.climatology_radius)
+                        args.climatology_radius,
+                        use_calendar_features=args.calendar_features)
     split = exp.split
     train_origins, val_origins = split.origins("train"), split.origins("val")
+    calendar_train = calendar_val = None
     if exp.samples_per_day == 24:
         if not len(train_origins) or not len(val_origins):
             raise ValueError("Empty train/validation origin set")
@@ -104,24 +112,37 @@ def train_one(exp, args, point_id, root):
         y_train = y_views[train_origins[0]+1:train_origins[-1]+2:split.train_stride]
         x_val = x_views[val_origins[0]-args.in_len+1:val_origins[-1]-args.in_len+2:split.eval_stride]
         y_val = y_views[val_origins[0]+1:val_origins[-1]+2:split.eval_stride]
+        if tr.use_calendar_features:
+            c_views = torch.from_numpy(tr.calendar_features).unfold(0, args.out_len, 1).transpose(1, 2)
+            calendar_train = c_views[train_origins[0]+1:train_origins[-1]+2:split.train_stride]
+            calendar_val = c_views[val_origins[0]+1:val_origins[-1]+2:split.eval_stride]
     else:
         x_train, y_train = tr.windows(train_origins, args.in_len, args.out_len)
         x_val, y_val = tr.windows(val_origins, args.in_len, args.out_len)
+        if tr.use_calendar_features:
+            calendar_train = tr.future_calendar(train_origins, args.out_len)
+            calendar_val = tr.future_calendar(val_origins, args.out_len)
         if (not np.isfinite(x_train).all() or not np.isfinite(y_train).all() or
                 not np.isfinite(x_val).all() or not np.isfinite(y_val).all()):
             raise ValueError(f"Nonfinite train/validation windows in {point_id}")
     set_seed(args.seed + point_idx)
     device = torch_device(args.device)
     config = default_config(args.model, hidden_size=args.hidden_size, dropout=args.dropout)
-    model = build_model(args.model, args.in_len, args.out_len,
-                        config, input_channels=x_train.shape[2]).to(device)
+    model = build_model(
+        args.model, args.in_len, args.out_len, config,
+        input_channels=x_train.shape[2],
+        calendar_channels=len(CALENDAR_FEATURE_NAMES) if args.calendar_features else 0,
+    ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate,
                                   weight_decay=args.weight_decay)
     scheduler = (torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", patience=args.lr_patience,
         factor=args.lr_factor, min_lr=args.min_lr)
         if args.scheduler == "plateau" else None)
-    loader = DataLoader(TensorDataset(torch.as_tensor(x_train), torch.as_tensor(y_train)),
+    train_tensors = [torch.as_tensor(x_train), torch.as_tensor(y_train)]
+    if calendar_train is not None:
+        train_tensors.append(torch.as_tensor(calendar_train))
+    loader = DataLoader(TensorDataset(*train_tensors),
                         batch_size=args.batch_size, shuffle=True, num_workers=0)
     dest = root / args.model / point_id
     dest.mkdir(parents=True, exist_ok=True)
@@ -133,8 +154,11 @@ def train_one(exp, args, point_id, root):
     bad_epochs = 0
     history = []
     saved = {
-        "format_version": 1, "model": args.model, "point_id": point_id,
+        "format_version": 2, "model": args.model, "point_id": point_id,
         "feature_set": args.feature_set, "target_mode": args.target_mode,
+        "calendar_features": bool(args.calendar_features),
+        "calendar_feature_names": list(CALENDAR_FEATURE_NAMES) if args.calendar_features else [],
+        "input_feature_names": list(tr.input_feature_names),
         "features_dir": str(exp.features.path), "flux_dataset_dir": str(exp.flux.path),
         "features_sha256": exp.hash,
         "feature_names": list(tr.feature_names),
@@ -162,12 +186,18 @@ def train_one(exp, args, point_id, root):
     for epoch in range(1, args.epochs+1):
         model.train()
         epoch_error, epoch_count = 0., 0
-        for xb, yb in loader:
+        for batch in loader:
+            if calendar_train is not None:
+                xb, yb, cb = batch
+                cb = cb.to(device)
+            else:
+                xb, yb = batch
+                cb = None
             xb, yb = xb.to(device), yb.to(device)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
                                 enabled=args.amp and device.type == "cuda"):
-                pred = model(xb)
+                pred = model(xb, cb) if cb is not None else model(xb)
                 loss = (pred.float() - yb).square().mean()
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Nonfinite loss: point={point_id}, epoch={epoch}")
@@ -178,7 +208,10 @@ def train_one(exp, args, point_id, root):
             epoch_error += float(loss.detach().item()) * len(xb)
             epoch_count += len(xb)
         train_mse = epoch_error / epoch_count
-        val_mse = _batched_score(model, x_val, y_val, device, args.batch_size, args.amp)
+        val_mse = _batched_score(
+            model, x_val, y_val, device, args.batch_size, args.amp,
+            future_calendar=calendar_val,
+        )
         improved = (val_mse < best_loss)
         meaningful = val_mse < (best_loss - args.min_delta)
         if improved:
@@ -229,10 +262,42 @@ def run(args):
                             train_stride=getattr(args, "train_stride", 1),
                             eval_stride=getattr(args, "eval_stride", 1))
     run_id = args.run_id or f"seed{args.seed}"
-    root = base_folder(results_override=args.results_dir, target_mode=args.target_mode,
-                       feature_set=args.feature_set, run_id=run_id, out_len=args.out_len,
-                       samples_per_day=exp.samples_per_day, period_label=getattr(args, "period", "1979-2026"))
     points = select_points(exp.point_ids, args.points)
+    if args.experiment_dir is not None:
+        bundle_config = {
+            "format_version": 1,
+            "features_sha256": exp.hash,
+            "features_dir": str(exp.features.path),
+            "flux_dataset_dir": str(exp.flux.path),
+            "feature_set": args.feature_set,
+            "samples_per_day": exp.samples_per_day,
+            "period": getattr(args, "period", "1979-2026"),
+            "dates_start": str(exp.features.dates[0]),
+            "dates_end": str(exp.features.dates[-1]),
+            "n_dates": int(exp.n_dates),
+            "point_ids": list(exp.point_ids),
+            "input_length": args.in_len,
+            "horizon": args.out_len,
+            "val_days": args.val_days,
+            "test_days": args.test_days,
+            "train_stride": exp.split.train_stride,
+            "eval_stride": exp.split.eval_stride,
+            "climatology_radius": args.climatology_radius,
+            "seed": args.seed,
+            "split": {
+                "train_end": exp.split.train_end,
+                "val_start": exp.split.val_start,
+                "val_end": exp.split.val_end,
+                "test_start": exp.split.test_start,
+                "test_end": exp.split.test_end,
+            },
+        }
+        bundle = prepare_experiment_bundle(args.experiment_dir, bundle_config)
+        root = bundle / "models" / experiment_variant(args.target_mode, args.calendar_features)
+    else:
+        root = base_folder(results_override=args.results_dir, target_mode=args.target_mode,
+                           feature_set=args.feature_set, run_id=run_id, out_len=args.out_len,
+                           samples_per_day=exp.samples_per_day, period_label=getattr(args, "period", "1979-2026"))
     print(f"[setup] features={exp.features.path} shape={exp.features.features.shape}"
           f" dates={exp.features.dates[0]}..{exp.features.dates[-1]}", flush=True)
     print(f"[setup] set={args.feature_set}, names={exp.selected_names(args.feature_set)}, "

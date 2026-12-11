@@ -7,6 +7,38 @@ import torch
 from torch import nn
 
 
+class CalendarProjection(nn.Module):
+    """Add a learned lead-wise correction from known future calendar covariates."""
+    def __init__(self, channels: int = 0, hidden: int = 32):
+        super().__init__()
+        self.channels = int(channels)
+        self.network = None
+        if self.channels:
+            self.network = nn.Sequential(
+                nn.Linear(self.channels, hidden),
+                nn.GELU(),
+                nn.Linear(hidden, 2),
+            )
+            # Start from the original history-only forecast and learn the calendar effect.
+            nn.init.zeros_(self.network[-1].weight)
+            nn.init.zeros_(self.network[-1].bias)
+
+    def forward(self, forecast, future_calendar=None):
+        if self.network is None:
+            if future_calendar is not None:
+                raise ValueError("Future calendar supplied to a model built without calendar channels")
+            return forecast
+        if future_calendar is None:
+            raise ValueError("This model requires future calendar covariates")
+        if future_calendar.ndim != 3 or future_calendar.shape[:2] != forecast.shape[:2]:
+            raise ValueError("future_calendar must have shape [batch, horizon, calendar_channels]")
+        if future_calendar.shape[-1] != self.channels:
+            raise ValueError(
+                f"Expected {self.channels} future calendar channels, got {future_calendar.shape[-1]}"
+            )
+        return forecast + self.network(future_calendar)
+
+
 class NBEATSBlock(nn.Module):
     """Produce backcast and forecast projections from a flattened history window."""
     def __init__(self, length, horizon, channels, width, depth, dropout):
@@ -29,12 +61,13 @@ class NBEATSBlock(nn.Module):
 
 class NBEATSForecaster(nn.Module):
     """Sum successive N-BEATS block forecasts while subtracting backcasts from the history residual."""
-    def __init__(self,length,horizon,channels,config):
+    def __init__(self,length,horizon,channels,config,calendar_channels=0):
         """Initialize NBEATSForecaster with ``length``, ``horizon``, ``channels``, ``config``."""
         super().__init__()
         self.horizon=horizon
+        self.calendar_projection=CalendarProjection(calendar_channels)
         self.blocks=nn.ModuleList([NBEATSBlock(length,horizon,channels,config['width'],config['depth'],config['dropout']) for _ in range(config['blocks'])])
-    def forward(self,x):
+    def forward(self,x,future_calendar=None):
         """Accumulate block forecasts and return a tensor of shape (batch, horizon, 2)."""
         residual=x.flatten(1)
         forecast=x.new_zeros(x.shape[0],self.horizon*2)
@@ -42,7 +75,8 @@ class NBEATSForecaster(nn.Module):
             back,fore=block(residual)
             residual=residual-back
             forecast=forecast+fore
-        return forecast.reshape(-1,self.horizon,2)
+        forecast=forecast.reshape(-1,self.horizon,2)
+        return self.calendar_projection(forecast,future_calendar)
 
 
 # --- Nhits ---
@@ -80,12 +114,13 @@ class NHITSBlock(nn.Module):
 
 class NHITSForecaster(nn.Module):
     """Combine multiscale N-HiTS blocks for joint two-channel forecasting."""
-    def __init__(self,length,horizon,channels,config):
+    def __init__(self,length,horizon,channels,config,calendar_channels=0):
         """Initialize NHITSForecaster with ``length``, ``horizon``, ``channels``, ``config``."""
         super().__init__()
         self.horizon=horizon
+        self.calendar_projection=CalendarProjection(calendar_channels)
         self.blocks=nn.ModuleList([NHITSBlock(length,horizon,channels,config['width'],config['depth'],config['dropout'],min(length,p),d) for p,d in zip(config['pool_sizes'],config['downsample']) for _ in range(config['blocks_per_scale'])])
-    def forward(self,x):
+    def forward(self,x,future_calendar=None):
         """Accumulate the multiscale residual forecasts with shape (batch, horizon, 2)."""
         residual=x
         forecast=x.new_zeros(x.shape[0],self.horizon,2)
@@ -93,7 +128,7 @@ class NHITSForecaster(nn.Module):
             back,fore=block(residual)
             residual=residual-back
             forecast=forecast+fore
-        return forecast
+        return self.calendar_projection(forecast,future_calendar)
 
 
 # --- Patchtst ---
@@ -102,35 +137,52 @@ class NHITSForecaster(nn.Module):
 
 
 class PatchTSTForecaster(nn.Module):
-    """Encode normalized overlapping history patches with a channel-independent Transformer."""
-    def __init__(self,length,horizon,channels,config):
-        """Initialize Patch TSTForecaster with ``length``, ``horizon``, ``channels``, ``config``."""
+    """Encode normalized history patches, including exogenous/calendar channels."""
+    def __init__(self,length,horizon,channels,config,calendar_channels=0):
         super().__init__()
-        if channels!=2:
-            raise ValueError('This channel-independent variant expects two target channels')
         self.patch=min(length,config['patch_len'])
         self.stride=min(self.patch,config['stride'])
         self.pad=self.stride
-        n_patches=(length+self.pad-self.patch)//self.stride+1
+        self.n_patches=(length+self.pad-self.patch)//self.stride+1
         dim=config['d_model']
         self.projection=nn.Linear(self.patch,dim)
-        self.position=nn.Parameter(torch.zeros(1,n_patches,dim))
+        self.position=nn.Parameter(torch.zeros(1,self.n_patches,dim))
         nn.init.normal_(self.position,std=0.02)
         layer=nn.TransformerEncoderLayer(dim,config['heads'],dim*2,config['dropout'],activation='gelu',batch_first=True,norm_first=True)
         self.encoder=nn.TransformerEncoder(layer,config['layers'],enable_nested_tensor=False)
-        self.head=nn.Sequential(nn.Flatten(1),nn.Dropout(config['dropout']),nn.Linear(n_patches*dim,horizon))
+        self.legacy_two_channel = channels == 2 and calendar_channels == 0
+        if self.legacy_two_channel:
+            # Preserve the original two-channel checkpoint layout.
+            self.head=nn.Sequential(nn.Flatten(1),nn.Dropout(config['dropout']),nn.Linear(self.n_patches*dim,horizon))
+        else:
+            # Encode channels independently, add a channel identity embedding, then pool.
+            self.channel_embedding=nn.Parameter(torch.zeros(1,channels,1,dim))
+            self.head=nn.Sequential(
+                nn.Flatten(1), nn.Dropout(config['dropout']),
+                nn.Linear(self.n_patches*dim,horizon*2)
+            )
         self.horizon=horizon
-    def forward(self,x):
-        """Normalize history, encode per-channel patches and restore forecast values to the original scale."""
+        self.calendar_projection=CalendarProjection(calendar_channels)
+
+    def forward(self,x,future_calendar=None):
+        """Encode each input channel's patches and decode two physical target channels."""
         b,t,c=x.shape
-        # RevIN-style per-window statistics; no future target statistics.
         mean=x.mean(dim=1,keepdim=True).detach()
         std=(x.var(dim=1,unbiased=False,keepdim=True)+1e-5).sqrt().detach()
         z=((x-mean)/std).transpose(1,2).reshape(b*c,1,t)
         z=F.pad(z,(0,self.pad),mode='replicate').squeeze(1).unfold(-1,self.patch,self.stride)
-        z=self.encoder(self.projection(z)+self.position)
-        y=self.head(z).reshape(b,c,self.horizon).transpose(1,2)
-        return y*std+mean
+        z=self.projection(z)+self.position
+        if self.legacy_two_channel:
+            z=self.encoder(z)
+            y=self.head(z).reshape(b,c,self.horizon).transpose(1,2)
+            y=y*std+mean
+        else:
+            z=z.reshape(b,c,self.n_patches,-1)+self.channel_embedding
+            z=self.encoder(z.reshape(b*c,self.n_patches,-1))
+            z=z.reshape(b,c,self.n_patches,-1).mean(dim=1)
+            y=self.head(z).reshape(b,self.horizon,2)
+            y=y*std[:,:,:2]+mean[:,:,:2]
+        return self.calendar_projection(y,future_calendar)
 
 
 # --- Dlinear ---
@@ -139,27 +191,43 @@ class PatchTSTForecaster(nn.Module):
 
 
 class DLinearForecaster(nn.Module):
-    """Project moving-average trend and residual components separately into the forecast horizon."""
-    def __init__(self,length,horizon,channels,config):
-        """Initialize DLinear Forecaster with ``length``, ``horizon``, ``channels``, ``config``."""
+    """Decompose all history channels and project them jointly to two target streams."""
+    def __init__(self,length,horizon,channels,config,calendar_channels=0):
         super().__init__()
-        if channels!=2:
-            raise ValueError('This DLinear variant expects two target channels')
         self.kernel=config['kernel_size']
         if self.kernel<1 or self.kernel%2==0:
             raise ValueError('Moving-average kernel must be positive and odd')
-        self.trend=nn.ModuleList([nn.Linear(length,horizon) for _ in range(2)])
-        self.residual=nn.ModuleList([nn.Linear(length,horizon) for _ in range(2)])
-        for layer in (*self.trend,*self.residual):
-            nn.init.constant_(layer.weight,1/length)
-            nn.init.zeros_(layer.bias)
-    def forward(self,x):
-        """Decompose history into trend and seasonal residuals and sum their lead-wise projections."""
+        self.legacy_two_channel = channels == 2 and calendar_channels == 0
+        if self.legacy_two_channel:
+            self.trend=nn.ModuleList([nn.Linear(length,horizon) for _ in range(2)])
+            self.residual=nn.ModuleList([nn.Linear(length,horizon) for _ in range(2)])
+            for layer in (*self.trend,*self.residual):
+                nn.init.constant_(layer.weight,1/length)
+                nn.init.zeros_(layer.bias)
+        else:
+            self.trend=nn.Linear(length*channels,horizon*2)
+            self.residual=nn.Linear(length*channels,horizon*2)
+            nn.init.constant_(self.trend.weight,1/(length*channels))
+            nn.init.zeros_(self.trend.bias)
+            nn.init.zeros_(self.residual.weight)
+            nn.init.zeros_(self.residual.bias)
+        self.horizon=horizon
+        self.calendar_projection=CalendarProjection(calendar_channels)
+
+    def forward(self,x,future_calendar=None):
+        """Decompose history into trend/residual components and forecast two targets."""
         z=x.transpose(1,2)
         k=self.kernel//2
         trend=F.avg_pool1d(F.pad(z,(k,k),mode='replicate'),self.kernel,stride=1)
         seasonal=z-trend
-        return torch.stack([self.trend[c](trend[:,c])+self.residual[c](seasonal[:,c]) for c in range(2)],dim=-1)
+        if self.legacy_two_channel:
+            forecast=torch.stack([
+                self.trend[c](trend[:,c])+self.residual[c](seasonal[:,c])
+                for c in range(2)
+            ],dim=-1)
+        else:
+            forecast=(self.trend(trend.flatten(1))+self.residual(seasonal.flatten(1))).reshape(-1,self.horizon,2)
+        return self.calendar_projection(forecast,future_calendar)
 
 
 # --- Tide ---
@@ -182,7 +250,7 @@ class ResidualDense(nn.Module):
 
 class TiDEForecaster(nn.Module):
     """Encode history with dense residual blocks and decode lead-specific two-channel predictions."""
-    def __init__(self,length,horizon,channels,config):
+    def __init__(self,length,horizon,channels,config,calendar_channels=0):
         """Initialize Ti DEForecaster with ``length``, ``horizon``, ``channels``, ``config``."""
         super().__init__()
         width=config['width']; decoder_dim=config['decoder_dim']; dropout=config['dropout']
@@ -193,11 +261,13 @@ class TiDEForecaster(nn.Module):
         self.temporal=ResidualDense(decoder_dim,decoder_dim,width,dropout)
         self.head=nn.Linear(decoder_dim,2)
         self.skip=nn.Linear(length*channels,horizon*2)
-    def forward(self,x):
+        self.calendar_projection=CalendarProjection(calendar_channels)
+    def forward(self,x,future_calendar=None):
         """Decode flattened history into lead-specific predictions and add a linear skip forecast."""
         z=x.flatten(1)
         decoded=self.decoder(self.encoder(z)).reshape(-1,self.horizon,self.decoder_dim)
-        return self.head(self.temporal(decoded))+self.skip(z).reshape(-1,self.horizon,2)
+        forecast=self.head(self.temporal(decoded))+self.skip(z).reshape(-1,self.horizon,2)
+        return self.calendar_projection(forecast,future_calendar)
 
 
 # --- Advanced ---
@@ -220,7 +290,7 @@ def advanced_config(name,hidden_size=None,dropout=0.1):
     raise ValueError(f'Unknown level-2 model: {name}')
 
 
-def advanced_model(name,length,horizon,channels,config):
-    """Instantiate the requested level-2 model for the specified history, horizon and channel count."""
+def advanced_model(name,length,horizon,channels,config,calendar_channels=0):
+    """Instantiate a level-2 model with optional known-future calendar covariates."""
     cls={'nbeats':NBEATSForecaster,'nhits':NHITSForecaster,'patchtst':PatchTSTForecaster,'dlinear':DLinearForecaster,'tide':TiDEForecaster}[name]
-    return cls(length,horizon,channels,config)
+    return cls(length,horizon,channels,config,calendar_channels=calendar_channels)
