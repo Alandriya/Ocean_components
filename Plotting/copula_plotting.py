@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from textwrap import fill
 import numpy as np
 import matplotlib.pyplot as plt
-from Plotting.language import with_plot_language
+from Plotting.language import translate_label, with_plot_language
 
 NAMES_EN = {"sensible": "Sensible heat flux", "latent": "Latent heat flux",
             "Flux": "Total heat flux", "SST": "Sea surface temperature",
@@ -258,13 +259,17 @@ def plot_copula_results(files_path_prefix, names, start_year, end_year, *, langu
                        np.trapezoid(bernstein, x1, axis=1)]
             for index, (x, reference, reconstructed) in enumerate(
                     zip((x1, x2), marginal_reference, derived), start=1):
-                fig, ax = plt.subplots(figsize=(7, 5), constrained_layout=True)
+                fig, ax = plt.subplots(figsize=(8.6, 5), constrained_layout=True)
                 try:
+                    # Localize before creating the legend: the global draw-time
+                    # adapter cannot resize an already packed legend text box.
+                    reference_label = fill(translate_label("1D stationary", language), width=28)
+                    reconstructed_label = fill(translate_label("Bernstein 2D marginal", language), width=28)
                     ax.plot(x, reference, color="tab:blue", lw=2,
-                            label="1D stationary")
+                            label=reference_label)
                     # Label: one-dimensional stationary density.
                     ax.plot(x, reconstructed, color="tab:orange", ls="--", lw=2,
-                            label="Bernstein 2D marginal")
+                            label=reconstructed_label)
                     # Label: marginal of the two-dimensional Bernstein copula.
                     ax.set_xlim(*(bounds_x if index == 1 else bounds_y))
                     ax.set_xlabel(NAMES_EN.get(names[index - 1], names[index - 1]))
@@ -273,7 +278,10 @@ def plot_copula_results(files_path_prefix, names, start_year, end_year, *, langu
                     # Probability density.
                     ax.set_title(f"Bernstein copula: marginal of {names[index - 1]}")
                     # Bernstein copula: marginal of the selected variable.
-                    ax.legend()
+                    legend_loc = "upper left" if names[index - 1] == "latent" else "upper right"
+                    ax.legend(loc=legend_loc, fontsize=9, frameon=True,
+                              borderpad=0.5, labelspacing=0.5, handlelength=2.4,
+                              borderaxespad=0.6)
                     _write_one(fig, f"bernstein_marginal_x{index}_eng.png")
                 finally:
                     plt.close(fig)

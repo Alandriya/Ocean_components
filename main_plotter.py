@@ -37,7 +37,7 @@ def main():
 
     # Add panel captions and an observation date to geographic video frames.
     video_frames = True
-    samples_per_day = 24  # 1 = daily, 24 = hourly maps/videos
+    samples_per_day = 1  # 1 = daily, 24 = hourly maps/videos
     hourly_end_year = 2027  # exclusive; must match the coefficient calculation period
 
     first_day = 0
@@ -45,7 +45,7 @@ def main():
     # first_day = (datetime.datetime(2025, 1, 1)-datetime.datetime(2019, 1, 1)).days
     # last_day = (datetime.datetime(2026, 1, 1)-datetime.datetime(2019, 1, 1)).days
     first_hour = 0  # offset from January 1 of start_year, UTC
-    last_hour = 24*90  # exclusive (first seven days); use None for all collected coefficients
+    last_hour = 24*90  # exclusive (first 90 days); use None for all collected coefficients
 
     hour_step = 1  # render every hour; 6 = every sixth hour
     video_source = "coefficients"  # coefficients / fluxes (hourly only)
@@ -55,7 +55,7 @@ def main():
     # monochrome = True  # Black-and-white versions for printing.
 
     files_path_prefix = SHARED_DATA_PREFIX
-    start_year = 2026
+    start_year = 19792026  # Select the full saved 1979-2026 period.
     end_year = start_year + 10
     if start_year == 2019:
         end_year = 2026
@@ -167,7 +167,7 @@ def main():
 
     # --------------------------------------------------------------------------
     # COEFFICIENT FRAMES: render A/B/C/F/FS maps for a selected time interval.
-    task = "coefficient_frames"
+    # task = "coefficient_frames"
     n_bins_2d = 12
 
     # --------------------------------------------------------------------------
@@ -198,7 +198,7 @@ def main():
 
     # --------------------------------------------------------------------------
     # COPULAS: saved rank densities, individual/combined contours, joint densities and marginals.
-    # task = "copulas"
+    task = "copulas"
     copula_plot_dpi = 300
 
     # --------------------------------------------------------------------------
