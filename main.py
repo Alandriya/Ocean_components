@@ -38,7 +38,7 @@ def run_selected_task(task, **settings):
     ----------
     task : str
         One of coefficients, bridge_coefficients, bbt, derived_cf, eigenvalues,
-        collect_eigenvalues, sde_conditions, mean_year, trends, components, stationary, stationary_spatial, copulas, copula_quintiles.
+        collect_eigenvalues, sde_conditions, mean_year, trends, components, stationary, stationary_spatial, copulas, copula_quintiles, copula_fp2d_compare.
     **settings : dict
         Settings matching the corresponding keyword variables in main().
 
@@ -490,6 +490,13 @@ def run_selected_task(task, **settings):
             sample_size=settings.get("stationary_sample_size", 400000),
             refresh_grouped=settings.get("stationary_refresh_grouped", False),
         )
+    elif task == "copula_fp2d_compare":
+        from Functional.copula import compare_copula_fp2d
+        return compare_copula_fp2d(
+            root, start_year, end_year, names=names,
+            method=settings.get("fp2d_method", "sp"),
+            bins=settings.get("fp2d_bins", (80, 80)),
+        )
     elif task == "copulas":
         return estimate_copula_characteristics(root, start_year, end_year,
                                                names=names, sample_size=settings["sample_size"],
@@ -627,7 +634,7 @@ def main():
     n_bins_2d = 12
     n_components = 3
     n_init = 10
-    samples_per_day = 24  # 1 = grouped (old workflow), 24 = hourly (no grouping)
+    samples_per_day = 1  # 1 = grouped (old workflow), 24 = hourly (no grouping)
     dt = 1.0 / samples_per_day  # time unit: days
     overwrite = True
     spectral_variables = ("Flux", "SST", "Pressure")
@@ -875,6 +882,7 @@ def main():
     empirical_bins = 60
     checkerboard_bins = 50
 
+    task = "copula_fp2d_compare"  # daily: samples_per_day = 1; reuse fp2d_method/bins
     # task = "copula_quintiles"  # use cached copula NPZ/JSON, no refitting
     copula_quintile_classes = 5
     copula_quintile_all_periods = False
@@ -919,7 +927,9 @@ def main():
     extract_1d_overwrite = False
     extract_1d_dry_run = False
 
-    task = "extract_1d_features"
+    # For joint-density comparison, replace the active task below with "copula_fp2d_compare".
+    # Also set samples_per_day = 1 above.
+    # task = "extract_1d_features"
     forecast_feature_set = "all" if samples_per_day == 1 else "flux"  # flux / era5 / all
     extract_1d_features_overwrite = False
     # ==========================================================================

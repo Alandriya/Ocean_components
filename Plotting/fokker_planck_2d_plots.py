@@ -701,3 +701,157 @@ def plot_fp2d_grid_convergence(
     )
 
     return figure_path, summary_path
+
+
+def _hdr_cells(mass, area, probability):
+    """Select highest-density cells until the requested mass is reached."""
+    density = (mass / area).ravel()
+    order = np.argsort(-density, kind="stable")
+    index = min(int(np.searchsorted(np.cumsum(mass.ravel()[order]), probability)),
+                len(order) - 1)
+    # Include tied cells rather than arbitrarily selecting among equal densities.
+    return (mass / area >= density[order[index]]) & (mass > 0)
+
+
+def plot_fp2d_copula_comparison(files_path_prefix, start_year, end_year, *,
+                               names=("sensible", "latent"), method="sp",
+                               bins=(80, 80), language=None, dpi=300,
+                               monochrome=False, histogram_bins=100,
+                               histogram_chunk_days=128, refresh_histograms=False,
+                               hybrid_options=None):
+    """Render the common-domain comparison saved by the numeric main task.
+
+    Compare empirical, direct FP2D, checkerboard and Bernstein joint densities
+    and highest-density regions on the saved common domain. Draw standalone
+    hybrid/histogram/FP2D/copula marginal overlays using the existing plotting
+    workflow. Probability distances are never recalculated here.
+    """
+    from Functional.copula import copula_fp2d_comparison_dir
+    from Plotting.hybrid_stationary_plots import (
+        COPULA_COMPARISON_STYLES, plot_hybrid_copula_fp2d_marginals,
+    )
+    from Plotting.language import get_plot_language, plot_language_context
+    from matplotlib.lines import Line2D
+
+    language = language or get_plot_language()
+    root = Path(files_path_prefix)
+    source = copula_fp2d_comparison_dir(root, names, start_year, end_year, method, bins)
+    cache = source / "comparison.npz"
+    if not cache.is_file():
+        raise FileNotFoundError(f"{cache} not found; run main.py task='copula_fp2d_compare' first")
+    models = ("empirical", "fp2d", "checkerboard", "bernstein")
+    with np.load(cache, allow_pickle=False) as data:
+        xe, ye = data["x_edges"], data["y_edges"]
+        domain = data["domain_mask"].astype(bool)
+        masses = {k: data[f"mass_{k}"] for k in models}
+    area = np.diff(xe)[:, None] * np.diff(ye)[None, :]
+    x = (xe[:-1] + xe[1:]) / 2
+    y = (ye[:-1] + ye[1:]) / 2
+    density = {k: np.ma.masked_where(~domain, v / area) for k, v in masses.items()}
+    ru = language == "ru"
+    labels = dict(zip(models,
+                      ("Эмпирическая", "Двумерная ФП", "Шахматная копула",
+                       "Копула Бернштейна") if ru else
+                      ("Empirical", "Direct 2D FP", "Checkerboard copula", "Bernstein copula")))
+    flux_names = ({"sensible": "Явный поток", "latent": "Скрытый поток"}
+                  if ru else {"sensible": "Sensible heat flux", "latent": "Latent heat flux"})
+    units = r"Вт/м$^2$" if ru else r"W/m$^2$"
+    flux_labels = [f"{flux_names.get(name, name)}, {units}" for name in names]
+    # Display limits only: do not crop or renormalize saved masses.
+    joint_limits = {"sensible": (-100, 100), "latent": (-350, 50)}
+    marginal_limits = {"sensible": (-150, 150), "latent": (-400, 100)}
+    grid_limits = ((xe[0], xe[-1]), (ye[0], ye[-1]))
+    joint_bounds = [joint_limits.get(name, bounds) for name, bounds in zip(names, grid_limits)]
+    # Only the contour view has the narrower sensible-flux window.
+    contour_bounds = [(-100, 60) if name == "sensible" else bounds
+                      for name, bounds in zip(names, joint_bounds)]
+    marginal_bounds = [marginal_limits.get(name, bounds) for name, bounds in zip(names, grid_limits)]
+    colors = ("#2675b8", "#4b347c",
+              COPULA_COMPARISON_STYLES["checkerboard"]["color"],
+              COPULA_COMPARISON_STYLES["bernstein"]["color"])
+    styles = ("-", (0, (3, 2)),
+              COPULA_COMPARISON_STYLES["checkerboard"]["linestyle"],
+              COPULA_COMPARISON_STYLES["bernstein"]["linestyle"])
+    widths = (1.15, 1.2, 1.45, 1.05)
+    if monochrome:
+        colors = ("0.45", "0.13", "0.27", "0.0")
+    lines = [
+        Line2D([0], [0], color=c, linestyle=s, lw=w, label=labels[k],
+               marker="D" if k == "bernstein" else None,
+               markersize=3.5, markerfacecolor="white", markeredgewidth=0.75)
+        for k, c, s, w in zip(models, colors, styles, widths)
+    ]
+    output = root / "Plots" / "FokkerPlanck2D" / "CopulaComparison" / source.name
+    suffix = ("ru" if ru else "eng") + ("_bw" if monochrome else "")
+    outputs = []
+
+    with plot_language_context(language):
+        fig, axes = plt.subplots(2, 2, figsize=(11, 8), sharex=True, sharey=True,
+                                 constrained_layout=True)
+        try:
+            vmax = max(float(pdf.max()) for pdf in density.values())
+            for ax, model in zip(axes.flat, models):
+                mesh = ax.pcolormesh(xe, ye, density[model].T, shading="flat",
+                                     cmap="Greys" if monochrome else "YlOrRd",
+                                     vmin=0.0, vmax=vmax, rasterized=True)
+                ax.set_title(labels[model])
+                ax.set_xlim(*joint_bounds[0])
+                ax.set_ylim(*joint_bounds[1])
+            for ax in axes[-1, :]:
+                ax.set_xlabel(flux_labels[0])
+            for ax in axes[:, 0]:
+                ax.set_ylabel(flux_labels[1])
+            cb = fig.colorbar(mesh, ax=axes, shrink=0.92, pad=0.02)
+            cb.set_label(("Совместная плотность" if ru else "Joint probability density")
+                         + (r", (Вт/м$^2$)$^{-2}$" if ru else r", (W/m$^2$)$^{-2}$"))
+            outputs.append(_save_figure(fig, output / f"joint_densities_{suffix}.png", dpi))
+        finally:
+            plt.close(fig)
+
+        fig, axes = plt.subplots(1, 2, figsize=(13, 6), sharex=True, sharey=True,
+                                 constrained_layout=True)
+        try:
+            # Pad with zero cells to close the contour at the edge of the rectangle.
+            xx = np.r_[2*xe[0]-x[0], x, 2*xe[-1]-x[-1]]
+            yy = np.r_[2*ye[0]-y[0], y, 2*ye[-1]-y[-1]]
+            for ax, probability in zip(axes, (0.50, 0.90)):
+                for k, color, style, width in zip(models, colors, styles, widths):
+                    region = np.pad(_hdr_cells(masses[k], area, probability).T, 1)
+                    contour = ax.contour(xx, yy, region.astype(float), levels=[0.5],
+                                         colors=[color], linestyles=[style],
+                                         linewidths=width,
+                                         zorder=5 if k == "bernstein" else 3)
+                    if k == "bernstein":
+                        # Mark selected actual contour vertices, not displaced
+                        # coordinates. Leave small isolated regions unmarked.
+                        for segment in contour.allsegs[0]:
+                            if len(segment) < 10:
+                                continue
+                            vertices = segment[:-1] if np.allclose(segment[0], segment[-1]) else segment
+                            step = max(1, int(np.ceil(len(vertices) / 9)))
+                            points = vertices[step // 2::step]
+                            ax.plot(points[:, 0], points[:, 1], linestyle="None",
+                                    marker="D", markersize=3.5,
+                                    markerfacecolor="white", markeredgecolor=color,
+                                    markeredgewidth=0.75, zorder=6)
+                ax.set_title(f"≥ {probability:.0%} " +
+                             ("вероятностной массы" if ru else "probability mass"))
+                ax.set_xlabel(flux_labels[0])
+                ax.set_xlim(*contour_bounds[0])
+                ax.set_ylim(*contour_bounds[1])
+            axes[0].set_ylabel(flux_labels[1])
+            # Legend outside the data area, with labels resolved before layout.
+            fig.legend(handles=lines, loc="outside lower center", ncols=2,
+                       fontsize=10, handlelength=3.6)
+            outputs.append(_save_figure(fig, output / f"joint_contour_overlay_{suffix}.png", dpi))
+        finally:
+            plt.close(fig)
+
+        outputs.extend(plot_hybrid_copula_fp2d_marginals(
+            root, start_year, end_year, names=names, phase_edges=(xe, ye),
+            fp2d_mass=masses["fp2d"], output_dir=output, xlimits=marginal_bounds,
+            language=language, dpi=dpi, monochrome=monochrome,
+            histogram_bins=histogram_bins, histogram_chunk_days=histogram_chunk_days,
+            refresh_histograms=refresh_histograms, hybrid_options=hybrid_options,
+        ))
+    return tuple(outputs)

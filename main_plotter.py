@@ -198,7 +198,7 @@ def main():
 
     # --------------------------------------------------------------------------
     # COPULAS: saved rank densities, individual/combined contours, joint densities and marginals.
-    task = "copulas"
+    # task = "copulas"
     copula_plot_dpi = 300
 
     # --------------------------------------------------------------------------
@@ -218,6 +218,7 @@ def main():
     # FOKKER-PLANCK 2D COMPARISON:
     # empirical joint density, stationary FP density, differences and marginals.
     # task = "fokker_planck_2d_compare"
+    task = "copula_fp2d_compare"  # compare cached common-grid masses; run main.py first
     fp2d_plot_method = "sp"
     fp2d_plot_bins = (80, 80)
     fp2d_relative_floor = 0.01
@@ -384,6 +385,25 @@ def main():
             sample_size=functional_sample_size,
             refresh_grouped=functional_refresh_grouped,
             verify_stationary=functional_verify_stationary,
+        )
+    if task == "copula_fp2d_compare":
+        from Plotting.fokker_planck_2d_plots import plot_fp2d_copula_comparison
+        return plot_fp2d_copula_comparison(
+            files_path_prefix, start_year, end_year, names=names,
+            method=fp2d_plot_method, bins=fp2d_plot_bins,
+            language=plot_language, dpi=fp2d_plot_dpi, monochrome=monochrome,
+            histogram_bins=histogram_bins, histogram_chunk_days=histogram_chunk_days,
+            refresh_histograms=refresh_histograms,
+            hybrid_options={
+                "tail_quantile": hybrid_tail_quantile,
+                "transition_quantile": hybrid_transition_quantile,
+                "reference_weight": hybrid_reference_weight,
+                "reference_period": hybrid_reference_period,
+                "sample_days": hybrid_sample_days,
+                "pixels_per_day": hybrid_pixels_per_day,
+                "refresh_samples": hybrid_refresh_samples,
+                "refresh_hybrid": hybrid_refresh_hybrid,
+            },
         )
     if task == "fokker_planck_2d_compare":
         return plot_fp2d_stationary_comparison(

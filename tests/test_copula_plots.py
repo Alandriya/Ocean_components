@@ -75,4 +75,60 @@ class TestRestoredCopulaPlots(unittest.TestCase):
             self.assertTrue(all(p.read_bytes() == content for p, content in contour_paths.items()))
 
 
+    def test_article_marginal_tail_ranges(self):
+        """Keep wider article windows and adapt if a saved tail extends past them."""
+        from Plotting.copula_plotting import _marginal_tail_bounds
+        from matplotlib.figure import Figure
+        x = np.linspace(-1200, 700, 191)
+        sensible = np.exp(-0.5*((x+10)/60)**2)
+        latent = np.exp(-0.5*((x+90)/200)**2)
+        sensible /= np.trapezoid(sensible, x)
+        latent /= np.trapezoid(latent, x)
+        baseline = (-800, 300)
+        bounds = _marginal_tail_bounds(x, latent, latent, baseline)
+        self.assertLessEqual(bounds[0], baseline[0])
+        self.assertGreater(bounds[1], baseline[1])
+        self.assertLess(latent[np.searchsorted(x, bounds[1])], 0.001*latent.max())
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root/"Functional"/"Copulas"
+            folder.mkdir(parents=True)
+            station = root/"Functional"/"Stationary"
+            station.mkdir(parents=True)
+            joint = np.outer(latent, sensible)
+            rank = (np.arange(20)+0.5)/20
+            rank_pdf = np.ones((20,20))
+            source = folder/"sensible-latent_1979-2026.npz"
+            np.savez_compressed(source, x1=x, x2=x, centers=rank, empirical=rank_pdf,
+                                gaussian=rank_pdf, student_t=rank_pdf,
+                                checkerboard_centers=rank, checkerboard=rank_pdf,
+                                bernstein_grid=rank, bernstein=rank_pdf,
+                                joint_gaussian=joint, joint_checkerboard=joint,
+                                joint_bernstein=joint)
+            stationary = station/"sensible-latent_1979-2026.npz"
+            np.savez_compressed(stationary, grid=x, pdf_sensible=sensible, pdf_latent=latent)
+            before = (source.read_bytes(), stationary.read_bytes())
+            saved = []
+            original = Figure.savefig
+
+            def check(fig, path, *args, **kwargs):
+                """Verify both article marginals are wide and labels are localized."""
+                filename = Path(path).name
+                if filename.startswith("bernstein_marginal_"):
+                    ax = fig.axes[0]
+                    variable = 0 if "x1" in filename else 1
+                    expected = ((-300,300), bounds)[variable]
+                    np.testing.assert_array_equal(ax.get_xlim(), expected)
+                    self.assertTrue(ax.get_xlabel().startswith(("Явный поток", "Скрытый поток")[variable]))
+                    saved.append(filename)
+                return original(fig, path, *args, **kwargs)
+
+            with patch.object(Figure, "savefig", check):
+                figures = plot_copula_results(root, ("sensible", "latent"),
+                                              1979, 2026, language="ru", dpi=75)
+            self.assertEqual(len(figures), 16)
+            self.assertEqual(len(saved), 2)
+            self.assertEqual(before, (source.read_bytes(), stationary.read_bytes()))
+
+
 if __name__=='__main__':unittest.main()

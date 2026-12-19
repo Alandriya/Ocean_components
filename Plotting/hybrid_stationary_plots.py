@@ -25,7 +25,7 @@ HIST_COLOR = "#1f77b4"          # blue: transparent ERA5 histogram
 HIST_EDGE_COLOR = "#2d6396"
 
 
-def _colored_sections(ax, grid, pdf, info):
+def _colored_sections(ax, grid, pdf, info, *, monochrome=False, linewidth=2.7):
     """Draw joined intervals with identical endpoints and no visible gaps."""
     l = info["left"]
     r = info["right"]
@@ -36,11 +36,14 @@ def _colored_sections(ax, grid, pdf, info):
     colors = [TAIL_COLOR, TRANSITION_COLOR, CORE_COLOR, TRANSITION_COLOR, TAIL_COLOR]
     labels = ["Empirical GPD tails", "Smooth C¹ transitions",
               "Stationary FP core", None, None]
-    for left, right, color, label in zip(anchors[:-1], anchors[1:], colors, labels):
+    styles = [":", "-.", "-", "-.", ":"] if monochrome else ["-"] * 5
+    if monochrome:
+        colors = ["0.25"] * 5
+    for left, right, color, label, style in zip(anchors[:-1], anchors[1:], colors, labels, styles):
         interior = grid[(grid > left) & (grid < right)]
         xx = np.concatenate(([left], interior, [right]))
         yy = np.interp(xx, grid, pdf)
-        ax.plot(xx, yy, color=color, lw=2.7, label=label, zorder=5)
+        ax.plot(xx, yy, color=color, ls=style, lw=linewidth, label=label, zorder=5)
     for v in anchors[1:-1]:
         ax.axvline(v, ls=":", lw=0.8, color="#777777", alpha=0.5, zorder=1)
 
@@ -171,6 +174,26 @@ MARGINAL_COLOR = "#4b347c"       # Purple, visually distinct from hybrid curves
 MARGINAL_LABEL = "2D stationary FP marginal (retained domain)"
 HIST_LABEL = "Observed ERA5 histogram (display range)"
 
+# Shared copula visual identity for the marginal and joint contour overlays.
+# Wide interrupted strokes below thin dots/markers preserve both models even
+# where their reconstructed curves occupy exactly the same coordinates.
+COPULA_COMPARISON_STYLES = {
+    "checkerboard": {"color": "#008837", "linestyle": (0, (8, 3.8))},
+    "bernstein": {"color": "#171717", "linestyle": (0, (0.9, 2.4))},
+}
+
+
+def _visible_marker_spacing(grid, bounds, target=10):
+    """Choose marker indices from the native grid within the display window."""
+    grid = np.asarray(grid)
+    if bounds is None:
+        bounds = (grid[0], grid[-1])
+    visible = np.flatnonzero((grid >= bounds[0]) & (grid <= bounds[1]))
+    if not visible.size:
+        return []
+    step = max(1, int(np.ceil(visible.size / target)))
+    return visible[step // 2::step].tolist()
+
 
 def _validate_hybrid(grid, density, name):
     """Check the returned hybrid arrays before plotting."""
@@ -187,7 +210,8 @@ def _validate_hybrid(grid, density, name):
     return grid, density
 
 
-def _panel(ax, name, hist, hybrid, marginal):
+def _panel(ax, name, hist, hybrid, marginal, *, copulas=None, xlim=None,
+           language=None, monochrome=False):
     """Draw one heat-flux panel, retaining the repository's hybrid color code."""
     hist_density, hist_edges = hist
     grid, hybrid_pdf, hybrid_info = hybrid
@@ -201,8 +225,8 @@ def _panel(ax, name, hist, hybrid, marginal):
         hist_density,
         hist_edges,
         fill=True,
-        facecolor=HIST_COLOR,
-        edgecolor=HIST_EDGE_COLOR,
+        facecolor="0.55" if monochrome else HIST_COLOR,
+        edgecolor="0.35" if monochrome else HIST_EDGE_COLOR,
         linewidth=0.5,
         alpha=0.26,
         label=HIST_LABEL,
@@ -210,26 +234,65 @@ def _panel(ax, name, hist, hybrid, marginal):
     )
     # This helper segments the hybrid PDF into stationary core, smooth joins,
     # and GPD tails exactly as in the original hybrid figure code.
-    _colored_sections(ax, grid, hybrid_pdf, hybrid_info)
+    # Thin only the crowded seven-series comparison. Leave the established
+    # standalone hybrid/FP figures and the joint contour styles unchanged.
+    _colored_sections(ax, grid, hybrid_pdf, hybrid_info, monochrome=monochrome,
+                      linewidth=1.35 if copulas is not None else 2.7)
     # Bin masses are converted to density in _marginals. A stairs plot is
     # appropriate because the reconstructed 2D marginal is piecewise constant.
     ax.stairs(
         marginal_pdf,
         edges,
-        color=MARGINAL_COLOR,
-        linewidth=2.4,
+        color="0.1" if monochrome else MARGINAL_COLOR,
+        linewidth=1.25 if copulas is not None else 2.4,
         linestyle="--",
         label=MARGINAL_LABEL,
         zorder=8,
     )
 
+    copula_labels = {
+        "checkerboard": "Checkerboard copula marginal",
+        "bernstein": "Bernstein copula marginal",
+    }
     config = _stationary_plot_config(name)
-    if config["xlim"] is not None:
-        ax.set_xlim(*config["xlim"])
+    bounds = config["xlim"] if xlim is None else xlim
+    if copulas is not None:
+        # Draw the wider checkerboard strokes first and the thinner Bernstein
+        # dots/diamonds on top. Neither density is shifted or resampled.
+        for model in ("checkerboard", "bernstein"):
+            if model not in copulas:
+                continue
+            copula_grid, copula_pdf = copulas[model]
+            style = dict(COPULA_COMPARISON_STYLES[model])
+            if monochrome:
+                style["color"] = "0.25" if model == "checkerboard" else "0.02"
+            bernstein = model == "bernstein"
+            marker_style = (
+                {"marker": "D", "markersize": 3.1, "markerfacecolor": "white",
+                 "markeredgewidth": 0.65, "markeredgecolor": style["color"],
+                 "markevery": _visible_marker_spacing(copula_grid, bounds)}
+                if bernstein else {}
+            )
+            ax.plot(copula_grid, copula_pdf, **style, **marker_style,
+                    lw=0.85 if bernstein else 1.25,
+                    dash_capstyle="round" if bernstein else "butt",
+                    label=copula_labels[model], zorder=7.6 if bernstein else 7)
+    if bounds is not None:
+        ax.set_xlim(*bounds)
     ax.set_ylim(bottom=0)
-    ax.set_title(NAMES.get(name, name), fontsize=14)
-    ax.set_xlabel(config["xlabel_en"], fontsize=12)
-    ax.set_ylabel("Probability density", fontsize=12)
+    if copulas is None:
+        ax.set_title(NAMES.get(name, name), fontsize=14)
+        ax.set_xlabel(config["xlabel_en"], fontsize=12)
+    else:
+        ru = language == "ru"
+        title = ({"sensible": "Явный поток", "latent": "Скрытый поток"}.get(name, name)
+                 if ru else NAMES.get(name, name))
+        ax.set_title(title, fontsize=14)
+        axis_label = (f"{title}, Вт/м²" if ru else
+                      f"{title}, W/m²")
+        ax.set_xlabel(axis_label, fontsize=12)
+    ax.set_ylabel("Плотность вероятности" if language == "ru" else "Probability density",
+                  fontsize=12)
 
     # Keep one instance of each label and order it as the reader expects.
     order = [
@@ -241,11 +304,30 @@ def _panel(ax, name, hist, hybrid, marginal):
     ]
     handles, labels = ax.get_legend_handles_labels()
     selected = {label: handle for handle, label in zip(handles, labels)}
+    if copulas is not None:
+        order.extend(copula_labels[model] for model in copula_labels if model in copulas)
+        # Translate before legend layout. Use short labels; the note explains
+        # the distinct normalization domains in the new comparison figure.
+        labels = ({
+            HIST_LABEL: "Гистограмма ERA5",
+            "Stationary FP core": "Центральная часть решения ФП",
+            "Smooth C¹ transitions": "Гладкие переходы C¹",
+            "Empirical GPD tails": "Эмпирические хвосты GPD",
+            MARGINAL_LABEL: "Двумерное решение ФП",
+            copula_labels["checkerboard"]: "Шахматная копула",
+            copula_labels["bernstein"]: "Копула Бернштейна",
+        } if language == "ru" else {
+            HIST_LABEL: "Observed ERA5 histogram",
+            MARGINAL_LABEL: "2D stationary FP marginal",
+        })
+    else:
+        labels = {}
     ax.legend(
         [selected[key] for key in order if key in selected],
-        [key for key in order if key in selected],
-        loc="upper right",
+        [labels.get(key, key) for key in order if key in selected],
+        loc="upper left" if copulas is not None and name == "latent" else "upper right",
         fontsize=8.6,
+        handlelength=5.0 if copulas is not None else 2.0,
         framealpha=0.92,
     )
     ax.grid(True, alpha=0.25)
@@ -495,6 +577,85 @@ def plot_hybrid_fp2d_marginal_overlay(
         "metrics_json": metric_json,
         "metrics_tex": metric_tex,
     }
+
+
+def plot_hybrid_copula_fp2d_marginals(
+        root, start_year, end_year, *, names, phase_edges, fp2d_mass,
+        output_dir, xlimits, language="en", dpi=300, monochrome=False,
+        histogram_bins=100, histogram_chunk_days=128, refresh_histograms=False,
+        hybrid_options=None):
+    """Overlay the original hybrid figure with two native copula marginals.
+
+    Reuse the repository's histogram and hybrid-density workflows. Plot the
+    unconditioned copula marginals on their original physical grid, not the
+    conditioned comparison masses; their tails must remain visible. Distances
+    from the common-domain numerical task are intentionally not recalculated.
+    """
+    from Functional.copula import calculate_copula_marginals
+    from Plotting.language import plot_language_context
+
+    root = Path(root)
+    pair = f"{names[0]}-{names[1]}"
+    source = root / "Functional" / "Copulas" / f"{pair}_{start_year}-{end_year}.npz"
+    if not source.is_file():
+        raise FileNotFoundError(f"Cached copula joint densities not found: {source}")
+    with np.load(source, allow_pickle=False) as data:
+        x1 = np.asarray(data["x1"], dtype=float)
+        x2 = np.asarray(data["x2"], dtype=float)
+        if any(grid.ndim != 1 or len(grid) < 2 or not np.isfinite(grid).all()
+               or not (np.diff(grid) > 0).all() for grid in (x1, x2)):
+            raise ValueError(f"Invalid copula grid in {source}")
+        marginals = {}
+        for model in ("checkerboard", "bernstein"):
+            density = np.asarray(data[f"joint_{model}"], dtype=float)
+            if (density.shape != (len(x2), len(x1)) or
+                    not np.isfinite(density).all() or np.any(density < 0)):
+                raise ValueError(f"Invalid joint_{model} density in {source}")
+            curves = calculate_copula_marginals(density, x1, x2)
+            marginals[model] = tuple(_validate_hybrid(grid, curve, model)
+                                     for grid, curve in zip((x1, x2), curves))
+
+    fp_marginals = _marginals(fp2d_mass, *phase_edges)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    suffix = ("ru" if language == "ru" else "eng") + ("_bw" if monochrome else "")
+    outputs = []
+    with plot_language_context(language), sns.axes_style("whitegrid"), plt.rc_context({
+        "font.size": 11, "axes.edgecolor": "#c9c9c9", "grid.color": "#dedede",
+        "figure.facecolor": "white", "savefig.facecolor": "white",
+    }):
+        for i, name in enumerate(names):
+            grid, pdf, _, info, _ = build_hybrid_density(
+                root, name, start_year, end_year, names=names, **(hybrid_options or {}))
+            grid, pdf = _validate_hybrid(grid, pdf, name)
+            config = _stationary_plot_config(name)
+            hist_range = config["hist_range"] or xlimits[i]
+            hist_density, hist_edges, _ = _observed_histogram(
+                root, name, start_year, end_year, bins=histogram_bins,
+                value_range=hist_range, chunk_days=histogram_chunk_days,
+                refresh=refresh_histograms)
+            curves = {key: values[i] for key, values in marginals.items()}
+            fig, ax = plt.subplots(figsize=(12, 7))
+            try:
+                _panel(ax, name, (hist_density, hist_edges), (grid, pdf, info),
+                       (phase_edges[i], fp_marginals[i]), copulas=curves,
+                       xlim=xlimits[i], language=language, monochrome=monochrome)
+                fig.subplots_adjust(bottom=0.17)
+                limits = f"[{hist_edges[0]:g}, {hist_edges[-1]:g}]"
+                note = (
+                    f"Разные области нормировки: гистограмма ERA5 {limits}; гибридная плотность и копулы — исходные сетки;\n"
+                    "двумерная ФП — область решателя."
+                    if language == "ru" else
+                    f"Different normalization domains: ERA5 histogram {limits}; hybrid PDF and copulas — original grids;\n"
+                    "2D stationary FP marginal — retained solver domain."
+                )
+                fig.text(0.5, 0.035, note, ha="center", fontsize=9, color="#555555")
+                destination = output_dir / f"marginal_{name}_{suffix}.png"
+                fig.savefig(destination, dpi=dpi, bbox_inches="tight")
+                outputs.append(destination)
+            finally:
+                plt.close(fig)
+    return tuple(outputs)
 
 
 def main(argv=None):

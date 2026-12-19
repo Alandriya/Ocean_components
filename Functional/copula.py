@@ -873,3 +873,203 @@ def estimate_copula_characteristics(files_path_prefix, start_year, end_year,
                                                       default=lambda x: float(x) if isinstance(x, np.number) else str(x)),
                                            encoding="utf-8")
     return target
+
+
+# --- Physical-space comparison with the direct FP2D stationary solution ---
+
+COPULA_FP2D_MODELS = ("empirical", "fp2d", "gaussian", "student_t",
+                       "checkerboard", "bernstein")
+
+
+def copula_fp2d_comparison_dir(root, names, start_year, end_year, method, bins):
+    """Return a separate output directory for a specific phase-grid comparison."""
+    label = f"{names[0]}-{names[1]}_{start_year}-{end_year}_{method}_{bins[0]}x{bins[1]}"
+    return Path(root) / "Functional" / "FokkerPlanck2D" / "CopulaComparison" / label
+
+
+def _comparison_grid(values, name):
+    """Validate a strictly increasing finite one-dimensional coordinate array."""
+    values = np.asarray(values, dtype=float)
+    if (values.ndim != 1 or len(values) < 2 or not np.all(np.isfinite(values))
+            or not np.all(np.diff(values) > 0)):
+        raise ValueError(f"{name} must be a finite, strictly increasing grid")
+    return values
+
+
+def _comparison_array(values, shape, name):
+    """Validate finite nonnegative density or probability-mass values."""
+    values = np.asarray(values, dtype=float)
+    if values.shape != shape or not np.all(np.isfinite(values)) or np.any(values < 0):
+        raise ValueError(f"{name} must be finite, nonnegative and have shape {shape}")
+    return values
+
+
+def _linear_cell_integrals(nodes, edges):
+    """Integrate each piecewise-linear nodal basis over each target interval.
+
+    Intervals outside the sampled support contribute zero. This preserves
+    mass exactly for a piecewise-linear interpolant, including partial cells.
+    """
+    left = np.maximum(edges[:-1, None], nodes[None, :-1])
+    right = np.minimum(edges[1:, None], nodes[None, 1:])
+    width = np.maximum(right - left, 0)
+    fraction = np.clip((left + (right - left) / 2 - nodes[:-1])
+                       / np.diff(nodes), 0, 1)
+    weights = np.zeros((len(edges) - 1, len(nodes)))
+    weights[:, :-1] += width * (1 - fraction)
+    weights[:, 1:] += width * fraction
+    return weights
+
+
+def integrate_copula_on_fp2d_grid(x, y, density, x_edges, y_edges):
+    """Integrate a cached nodal copula PDF over the direct FP2D physical cells.
+
+    Copula arrays are indexed [y, x], while FP2D arrays are indexed [x, y].
+    Tensor-product linear interpolation is integrated analytically over each
+    target cell; outside the cached node rectangle the finite-grid PDF is zero.
+    Return unconditioned cell masses and their original full-grid integral.
+    """
+    x = _comparison_grid(x, "copula x1")
+    y = _comparison_grid(y, "copula x2")
+    x_edges = _comparison_grid(x_edges, "FP2D x_edges")
+    y_edges = _comparison_grid(y_edges, "FP2D y_edges")
+    density = _comparison_array(density, (len(y), len(x)), "copula density")
+    wx = _linear_cell_integrals(x, x_edges)
+    wy = _linear_cell_integrals(y, y_edges)
+    total = float(trapezoid_weights(y) @ density @ trapezoid_weights(x))
+    if not np.isfinite(total) or total <= 0:
+        raise ValueError("Copula density has no positive finite integral")
+    return (wx @ density.T @ wy.T) / total, total
+
+
+def _condition_comparison_mass(mass, domain, name):
+    """Condition nonnegative mass on the common retained FP2D cells."""
+    mass = _comparison_array(mass, domain.shape, name)
+    retained = np.where(domain, mass, 0.0)
+    total = float(retained.sum())
+    if not np.isfinite(total) or total <= 0:
+        raise ValueError(f"No positive probability for {name} on the FP2D domain")
+    return retained / total, total
+
+
+def _cached_student_joint(data, copula_file, x, y):
+    """Load a joint Student PDF or reconstruct it from the legacy fit cache.
+
+    The balanced checkerboard PDF preserves the original 1D stationary
+    marginals on the same nodal grid. Integrating it recovers those marginals
+    without rereading possibly changed stationary files or fitting any model.
+    """
+    if "joint_student_t" in data.files:
+        return data["joint_student_t"], "cached joint_student_t"
+    summary_file = Path(copula_file).with_suffix(".json")
+    if not summary_file.is_file():
+        raise FileNotFoundError(f"Student-t fit parameters not found: {summary_file}; "
+                                "run the copulas task to restore its NPZ/JSON cache")
+    summary = json.loads(summary_file.read_text(encoding="utf-8"))
+    try:
+        rho, df = float(summary["student_t_rho"]), float(summary["student_t_df"])
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ValueError(f"Missing/invalid Student-t parameters in {summary_file}") from exc
+    if not (np.isfinite(rho) and abs(rho) < 1 and np.isfinite(df) and df > 0):
+        raise ValueError(f"Invalid Student-t parameters in {summary_file}")
+    checkerboard = _comparison_array(data["joint_checkerboard"],
+                                     (len(y), len(x)), "joint_checkerboard")
+    p1, p2 = calculate_copula_marginals(checkerboard, x, y)
+    p1, p2 = normalize_1d_density(x, p1), normalize_1d_density(y, p2)
+    u, v = np.meshgrid(calculate_cdf_from_density(x, p1),
+                       calculate_cdf_from_density(y, p2))
+    joint = student_t_copula_density(u, v, rho, df) * p2[:, None] * p1[None, :]
+    return joint, "reconstructed from cached Student-t fit and balanced checkerboard marginals"
+
+
+def compare_copula_fp2d(files_path_prefix, start_year, end_year, *,
+                       names=("sensible", "latent"), method="sp", bins=(80, 80)):
+    """Compare four cached copula joint PDFs with direct FP2D and ERA5.
+
+    All six distributions are compared as probability masses in the SAME
+    physical cells and conditioned on the saved FP2D solver mask. Input NPZs
+    are read-only. Report the copula mass surviving the rectangle and mask
+    before conditioning, so tail truncation is visible. The distances quantify
+    cell-mass differences, not continuous sub-cell or rank-space differences.
+
+    Returns the output directory containing comparison.npz, distances.csv
+    (all unordered pairs), and summary.json (diagnostics and sources).
+    """
+    from itertools import combinations
+    from Functional.fokker_planck_2d_solver import _comparison_metrics, _phase_file
+
+    root = Path(files_path_prefix)
+    copula_file = root / "Functional" / "Copulas" / f"{names[0]}-{names[1]}_{start_year}-{end_year}.npz"
+    phase = _phase_file(root, names, start_year, end_year, method, bins)
+    fp_file = phase.parent / "Stationary" / (phase.stem + "_stationary_wide_stencil.npz")
+    for path in (copula_file, fp_file):
+        if not path.is_file():
+            raise FileNotFoundError(f"Required cached result not found: {path}")
+    with np.load(fp_file, allow_pickle=False) as fp:
+        xe = _comparison_grid(fp["x_edges"], "FP2D x_edges")
+        ye = _comparison_grid(fp["y_edges"], "FP2D y_edges")
+        domain = np.asarray(fp["domain_mask"], dtype=bool)
+        if domain.shape != (len(xe)-1, len(ye)-1) or not domain.any():
+            raise ValueError("Invalid or empty FP2D solver mask")
+        if domain.shape != tuple(bins):
+            raise ValueError(f"FP2D grid {domain.shape} does not match requested bins {bins}")
+        masses = {}
+        for model, key in (("empirical", "empirical_mass_conditioned"),
+                           ("fp2d", "stationary_mass")):
+            masses[model], _ = _condition_comparison_mass(fp[key], domain, model)
+
+    diagnostics = {}
+    with np.load(copula_file, allow_pickle=False) as data:
+        x = _comparison_grid(data["x1"], "copula x1")
+        y = _comparison_grid(data["x2"], "copula x2")
+        student, student_source = _cached_student_joint(data, copula_file, x, y)
+        for model in COPULA_FP2D_MODELS[2:]:
+            pdf = student if model == "student_t" else data[f"joint_{model}"]
+            cell_mass, original_integral = integrate_copula_on_fp2d_grid(x, y, pdf, xe, ye)
+            masses[model], retained = _condition_comparison_mass(cell_mass, domain, model)
+            diagnostics[model] = {
+                "original_nodal_integral": original_integral,
+                "mass_in_fp2d_rectangle": float(cell_mass.sum()),
+                "mass_in_solver_domain": retained,
+                "mass_outside_solver_domain": max(0.0, 1.0 - retained),
+            }
+
+    rows = []
+    for first, second in combinations(COPULA_FP2D_MODELS, 2):
+        metrics = _comparison_metrics(masses[first], masses[second], domain)
+        rows.append({"model_a": first, "model_b": second, **metrics})
+    area = np.diff(xe)[:, None] * np.diff(ye)[None, :]
+    overlap = (np.maximum(0, np.minimum(xe[1:], x[-1]) - np.maximum(xe[:-1], x[0]))[:, None]
+               * np.maximum(0, np.minimum(ye[1:], y[-1]) - np.maximum(ye[:-1], y[0]))[None, :])
+    output = copula_fp2d_comparison_dir(root, names, start_year, end_year, method, bins)
+    output.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(output / "comparison.npz", x_edges=xe, y_edges=ye,
+                        domain_mask=domain, **{f"mass_{k}": v for k, v in masses.items()})
+    with (output / "distances.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    summary = {
+        "pair": list(names), "period": [start_year, end_year],
+        "fp2d_method": method, "fp2d_bins": list(bins),
+        "sources": {"copula": str(copula_file), "fp2d": str(fp_file),
+                    "student_t": student_source,
+                    "student_t_fit_json": (str(copula_file.with_suffix(".json"))
+                                           if student_source.startswith("reconstructed") else None)},
+        "domain": "physical FP2D cells, conditioned on retained solver mask",
+        "projection": "exact cell integrals of tensor-product linear nodal interpolant; zero outside cached node rectangle",
+        "retained_solver_cells": int(domain.sum()),
+        "solver_area_covered_by_copula_grid_fraction": float(overlap[domain].sum() / area[domain].sum()),
+        "empirical_mass_outside_copula_grid": float(np.sum(masses["empirical"] * np.clip(1 - overlap/area, 0, 1))),
+        "fp2d_mass_outside_copula_grid": float(np.sum(masses["fp2d"] * np.clip(1 - overlap/area, 0, 1))),
+        "copula_mass_before_conditioning": diagnostics,
+        "pairwise_distances": rows,
+    }
+    (output / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False),
+                                          encoding="utf-8")
+    print(f"[copula/FP2D] Saved comparison: {output}", flush=True)
+    for row in rows:
+        print(f"{row['model_a']:>12} vs {row['model_b']:<12} "
+              f"TV={row['total_variation_distance']:.6f} "
+              f"H={row['hellinger_distance']:.6f}", flush=True)
+    return output

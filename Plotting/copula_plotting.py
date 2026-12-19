@@ -15,6 +15,26 @@ NAMES_EN = {"sensible": "Sensible heat flux", "latent": "Latent heat flux",
             "F": "Coefficient F", "FS": "Coefficient FS"}
 
 
+def _marginal_tail_bounds(x, reference, reconstructed, baseline):
+    """Expand a marginal display until both saved curves are near zero.
+
+    Use a relative density threshold of 0.1% of each curve's peak and a
+    one-node margin. Never synthesize missing tails outside the source grid.
+    The baseline is retained even if the cached support is narrower.
+    """
+    lo, hi = baseline
+    for curve in (reference, reconstructed):
+        curve = np.asarray(curve, dtype=float)
+        peak = np.max(curve[np.isfinite(curve)], initial=0.0)
+        if peak <= 0:
+            continue
+        substantial = np.flatnonzero(np.isfinite(curve) & (curve >= 0.001 * peak))
+        if substantial.size:
+            lo = min(lo, float(x[max(0, substantial[0] - 1)]))
+            hi = max(hi, float(x[min(len(x) - 1, substantial[-1] + 1)]))
+    return lo, hi
+
+
 @with_plot_language
 def plot_copula_results(files_path_prefix, names, start_year, end_year, *, language="en", dpi=300,
                         monochrome=False):
@@ -46,6 +66,10 @@ def plot_copula_results(files_path_prefix, names, start_year, end_year, *, langu
     suffix = "eng" if language == "en" else "ru"
     cmap = "YlOrRd"  # Keep the original yellow/orange/red palette.
     display_ranges = {"sensible": (-100.0, 100.0), "latent": (-250.0, 50.0)}
+    # Marginal figures in the copula article use the broader stationary-plot
+    # windows. Expand further on the saved grid if either curve has a
+    # visually significant tail outside those windows.
+    marginal_ranges = {"sensible": (-300.0, 300.0), "latent": (-800.0, 300.0)}
     rank_models = (
         ("empirical", "centers", "Empirical copula", "copula_empirical_eng.png"),
         # Label: empirical copula.
@@ -271,8 +295,17 @@ def plot_copula_results(files_path_prefix, names, start_year, end_year, *, langu
                     ax.plot(x, reconstructed, color="tab:orange", ls="--", lw=2,
                             label=reconstructed_label)
                     # Label: marginal of the two-dimensional Bernstein copula.
-                    ax.set_xlim(*(bounds_x if index == 1 else bounds_y))
-                    ax.set_xlabel(NAMES_EN.get(names[index - 1], names[index - 1]))
+                    variable = names[index - 1]
+                    bounds = marginal_ranges.get(variable, (bounds_x if index == 1 else bounds_y))
+                    ax.set_xlim(*_marginal_tail_bounds(x, reference, reconstructed, bounds))
+                    # Resolve the shorter Russian labels before drawing.
+                    axis_label = ({"sensible": "Явный поток, Вт/м²",
+                                   "latent": "Скрытый поток, Вт/м²"}.get(
+                                       variable, NAMES_EN.get(variable, variable))
+                                  if language == "ru" else
+                                  NAMES_EN.get(variable, variable))
+                    ax.set_xlabel(axis_label)
+                    ax.set_ylim(bottom=0)
                     # ax.set_xlabel(NAMES_RU.get(names[index - 1], names[index - 1]))
                     ax.set_ylabel("Probability density")
                     # Probability density.
