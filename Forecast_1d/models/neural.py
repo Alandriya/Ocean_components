@@ -9,22 +9,34 @@ from torch import nn
 import torch.nn.functional as F
 
 
+def tcn_receptive_field(kernel_size, dilations):
+    """Two stride-one causal convolutions per residual block."""
+    return 1 + 2 * (kernel_size - 1) * sum(dilations)
+
+
 def default_config(name: str, hidden_size: int | None = None,
-                   dropout: float = 0.1) -> dict:
+                   dropout: float = 0.1, *, input_length: int | None = None) -> dict:
     """Compute default config for neural from ``name``, ``hidden_size``, ``dropout``."""
     if name in LEVEL2:
         from .advanced import advanced_config
-        return advanced_config(name, hidden_size, dropout)
+        config = advanced_config(name, hidden_size, dropout)
+        if name == "patchtst" and input_length is not None:
+            config["preserve_calendar_scale"] = True
+        return config
     if name == "mlp":
         hidden = [128, 64] if hidden_size is None else [
             int(hidden_size), max(8, int(hidden_size) // 2)
         ]
         return {"hidden_sizes": hidden, "dropout": float(dropout)}
     if name == "tcn":
+        dilations = [1, 2, 4, 8]
+        if input_length is not None:
+            while tcn_receptive_field(3, dilations) < input_length:
+                dilations.append(2 * dilations[-1])
         return {
             "channels": 32 if hidden_size is None else int(hidden_size),
             "kernel_size": 3,
-            "dilations": [1, 2, 4, 8],
+            "dilations": dilations,
             "dropout": float(dropout),
         }
     if name == "gru":

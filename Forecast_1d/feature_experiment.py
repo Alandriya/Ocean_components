@@ -10,13 +10,14 @@ import hashlib
 import json
 import os
 import random
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from .data import PointDataset, dataset_dir, results_dir
-from .feature_data import PointHistoryFeatures
+from .feature_data import PointHistoryFeatures, resolve_window_lengths
 from Forecast_1d.models.baselines import calendar_index, fit_seasonal
 from .experiment import DEFAULT_HORIZON
 
@@ -28,6 +29,86 @@ CALENDAR_FEATURE_NAMES = (
     "year_sin", "year_cos",
     "year_sin2", "year_cos2",
 )
+
+
+def add_window_arguments(parser):
+    parser.add_argument("--in-len", type=int, default=None,
+                        help="History in observations; hourly default 336 (14 days), daily 60")
+    parser.add_argument("--out-len", type=int, default=None,
+                        help="Horizon in observations; hourly default 120 (5 days), daily 14")
+
+
+def audit_windows(exp):
+    """Check all origin sets and describe the exact date intervals, without fitting models."""
+    s = exp.split
+    dates = exp.features.dates
+    report = {"samples_per_day": exp.samples_per_day,
+              "history": s.in_len, "horizon": s.out_len,
+              "history_days": s.in_len / exp.samples_per_day,
+              "horizon_days": s.out_len / exp.samples_per_day,
+              "train_stride": s.train_stride, "eval_stride": s.eval_stride,
+              "date_start": str(dates[0]), "date_end": str(dates[-1]),
+              "n_dates": exp.n_dates, "points": list(exp.point_ids),
+              "features_sha256": exp.hash, "splits": {}}
+    flux_manifest = exp.flux.path / "manifest.json"
+    if flux_manifest.is_file():
+        source = json.loads(flux_manifest.read_text(encoding="utf-8"))
+        report["flux_value_units"] = source.get("value_units")
+        report["flux_value_processing"] = source.get("value_processing")
+        if source.get("samples_per_day", exp.samples_per_day) != exp.samples_per_day:
+            raise ValueError("Flux manifest resolution mismatch")
+        if exp.samples_per_day == 24 and source.get("value_units") is not None:
+            units = source["value_units"]
+            if any(units.get(channel) != "W m-2" for channel in ("sensible", "latent")):
+                raise ValueError(f"Unexpected hourly flux units in manifest: {units}")
+    else:
+        report["flux_value_units"] = None
+    for name, lo, hi in (("train", 0, s.train_end),
+                         ("val", s.val_start, s.val_end),
+                         ("test", s.test_start, s.test_end)):
+        origins = s.origins(name)
+        if not len(origins) or origins[0] - s.in_len + 1 < 0:
+            raise ValueError(f"{name}: no valid historical windows")
+        if origins[0] + 1 < lo or origins[-1] + s.out_len >= hi:
+            raise ValueError(f"{name}: forecast labels cross the split boundaries")
+        report["splits"][name] = {
+            "n_origins": len(origins), "split_start": str(dates[lo]),
+            "split_end": str(dates[hi-1]),
+            "first_history_start": str(dates[origins[0]-s.in_len+1]),
+            "first_history_end": str(dates[origins[0]]),
+            "first_target_start": str(dates[origins[0]+1]),
+            "first_target_end": str(dates[origins[0]+s.out_len]),
+            "last_origin": str(dates[origins[-1]]),
+            "last_target_end": str(dates[origins[-1]+s.out_len]),
+        }
+    return report
+
+
+def contiguous_window_views(transform, origins, in_len, out_len, stride):
+    """Memory-efficient train/validation windows, checked against indexed semantics."""
+    import torch
+
+    if not len(origins) or (len(origins) > 1 and not np.all(np.diff(origins) == stride)):
+        raise ValueError("Unfold requires nonempty, regularly spaced origins")
+    if origins[0] < in_len - 1 or origins[-1] + out_len >= transform.exp.n_dates:
+        raise ValueError("Unfold origins exceed data bounds")
+    def views(array, length, first, last):
+        return torch.from_numpy(array).unfold(0, length, 1).transpose(1, 2)[first:last+1:stride]
+    x = views(transform.x_norm, in_len, origins[0]-in_len+1, origins[-1]-in_len+1)
+    y = views(transform.y_norm, out_len, origins[0]+1, origins[-1]+1)
+    c = (views(transform.calendar_features, out_len, origins[0]+1, origins[-1]+1)
+         if transform.use_calendar_features else None)
+    if x.shape != (len(origins), in_len, transform.x_norm.shape[1]) or y.shape != (len(origins), out_len, 2):
+        raise AssertionError("Unexpected unfold window shape")
+    # Compare both edges of each split against evaluation's indexed path.
+    edge = np.array([0, len(origins)-1])
+    xe, ye = transform.windows(origins[edge], in_len, out_len)
+    np.testing.assert_array_equal(x[edge.tolist()].numpy(), xe)
+    np.testing.assert_array_equal(y[edge.tolist()].numpy(), ye)
+    if c is not None:
+        np.testing.assert_array_equal(c[edge.tolist()].numpy(), transform.future_calendar(origins[edge], out_len))
+    return x, y, c
+
 
 
 def make_calendar_features(dates: np.ndarray) -> np.ndarray:
@@ -62,19 +143,23 @@ def prepare_experiment_bundle(directory, config: dict) -> Path:
     root = Path(directory).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     config_path = root / "experiment_config.json"
-    if config_path.exists():
-        saved = json.loads(config_path.read_text(encoding="utf-8"))
-        mismatches = [key for key, value in config.items() if saved.get(key) != value]
-        if mismatches:
-            raise ValueError(
-                "Experiment bundle configuration mismatch for: " + ", ".join(mismatches)
-                + ". Use a new --experiment-dir for a different dataset or split."
-            )
-    else:
-        temp = config_path.with_name(config_path.name + f".{os.getpid()}.tmp")
-        temp.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n",
-                        encoding="utf-8")
-        temp.replace(config_path)
+    if not config_path.exists():
+        # Publish a fully written file, without replacing an already-published config.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root,
+                                         prefix=".config-", delete=False) as handle:
+            temp = Path(handle.name)
+            json.dump(config, handle, indent=2, ensure_ascii=False)
+        try:
+            os.link(temp, config_path)
+        except FileExistsError:
+            pass
+        finally:
+            temp.unlink(missing_ok=True)
+    saved = json.loads(config_path.read_text(encoding="utf-8"))
+    mismatches = [key for key, value in config.items() if saved.get(key) != value]
+    if mismatches:
+        raise ValueError("Experiment bundle configuration mismatch for: " + ", ".join(mismatches)
+                         + ". Use a new --experiment-dir for a different dataset or split.")
 
     manifest_path = root / "bundle_manifest.json"
     if not manifest_path.exists():
@@ -83,14 +168,20 @@ def prepare_experiment_bundle(directory, config: dict) -> Path:
             "config_file": "experiment_config.json",
             "models_directory": "models",
             "evaluations_directory": "evaluations",
-            "summary_files": ["summary.csv", "summary.json"],
+            "summary_files": ["summary.csv", "summary.json", "summary_by_channel_day.csv"],
             "variants": ["anomaly_no_calendar", "raw_calendar", "anomaly_calendar"],
             "note": "Archive this directory to preserve checkpoints, predictions, metrics and metadata.",
         }
-        temp = manifest_path.with_name(manifest_path.name + f".{os.getpid()}.tmp")
-        temp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
-                        encoding="utf-8")
-        temp.replace(manifest_path)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root,
+                                         prefix=".manifest-", delete=False) as handle:
+            temp = Path(handle.name)
+            json.dump(manifest, handle, indent=2, ensure_ascii=False)
+        try:
+            os.link(temp, manifest_path)
+        except FileExistsError:
+            pass
+        finally:
+            temp.unlink(missing_ok=True)
     return root
 
 
@@ -146,11 +237,12 @@ class TimeSplits:
 class FeatureExperiment:
     """Ensure original flux and ERA5 augmented values share the same daily index."""
     def __init__(self, *, features_directory=None, flux_directory=None,
-                 in_len=60, out_len=DEFAULT_HORIZON, val_days=730, test_days=365,
+                 in_len=None, out_len=None, val_days=730, test_days=365,
                  samples_per_day=1, period_label="1979-2026", train_stride=1, eval_stride=1):
         """Initialize Feature Experiment with ``features_directory``, ``flux_directory``, ``in_len``, ``out_len``, ``val_days``, ``test_days``."""
         if samples_per_day not in (1, 24) or min(train_stride, eval_stride) < 1:
             raise ValueError("Invalid resolution or origin stride")
+        in_len, out_len = resolve_window_lengths(samples_per_day, in_len, out_len)
         self.samples_per_day = samples_per_day
         self.flux = PointDataset(dataset_dir(flux_directory, samples_per_day=samples_per_day, period_label=period_label),
                                  samples_per_day=samples_per_day)
@@ -166,7 +258,7 @@ class FeatureExperiment:
                     if site_new.get(field) != site_old.get(field):
                         raise ValueError(f"Feature site mismatch for {site_new.get('id')}: {field}")
         if f.n_dates > b.n_dates or not np.array_equal(f.dates, b.dates[:f.n_dates]):
-            raise ValueError("ERA5 feature dates are not an exact prefix of the original daily flux dates")
+            raise ValueError("ERA5 feature dates are not an exact prefix of the original flux timestamps")
         if not np.array_equal(f.targets, b.values[:f.n_dates], equal_nan=True):
             raise ValueError("ERA5 targets differ from original flux centers. Refuse to train on shifted data")
         expected_prefix = ("sensible", "latent", "sst", "sp", "u10", "v10", "t2m", "d2m")
@@ -181,6 +273,8 @@ class FeatureExperiment:
                                 train_stride, eval_stride)
         if len(self.split.origins("test")) == 0:
             raise ValueError("ERA5 history is too short for any full test forecast")
+        if any(len(self.split.origins(name)) == 0 for name in ("train", "val", "test")):
+            raise ValueError("A split has no full forecast windows")
         self.hash = checksum_features(f.path)
         self.n_dates = f.n_dates
         self.point_ids = f.point_ids
@@ -285,6 +379,8 @@ class PointTransform:
         self.y_scale = np.where(self.y_scale < 1e-8, 1., self.y_scale)
         self.x_norm = ((self.x_work - self.x_mean) / self.x_scale).astype(np.float32)
         self.y_norm = ((self.y_work - self.y_mean) / self.y_scale).astype(np.float32)
+        if not np.isfinite(self.x_norm).all() or not np.isfinite(self.y_norm).all():
+            raise ValueError("Nonfinite normalized features or targets")
         if self.use_calendar_features:
             # Calendar covariates are already bounded to [-1, 1]; do not standardize them.
             self.x_norm = np.concatenate((self.x_norm, self.calendar_features), axis=1)
@@ -351,4 +447,6 @@ def save_json(path, obj):
     """Serialize the supplied result to a JSON file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False)+"\n",encoding="utf-8")
+    temp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    temp.write_text(json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False)+"\n", encoding="utf-8")
+    temp.replace(path)

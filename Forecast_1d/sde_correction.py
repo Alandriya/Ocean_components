@@ -16,14 +16,20 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-from threadpoolctl import threadpool_limits
-
-from Coefficients.common import (GRID_SHAPE, load_series, prepare_pair_transition,
-                                 covariance_to_diffusion, unpack_b_matrix)
-from Coefficients.semiparametric import estimate_sp_2d
-from Data_processing.io import hourly_field_paths, read_field_timestamps, read_ocean_mask
-from .data import PointDataset, data_root
-from .feature_experiment import checksum_features
+# Spectral mode only needs NumPy. Keep the existing estimator dependencies lazy.
+def _load_sp_dependencies():
+    global threadpool_limits, GRID_SHAPE, load_series, prepare_pair_transition
+    global covariance_to_diffusion, unpack_b_matrix, estimate_sp_2d
+    global hourly_field_paths, read_field_timestamps, read_ocean_mask
+    global PointDataset, data_root, checksum_features
+    from threadpoolctl import threadpool_limits
+    
+    from Coefficients.common import (GRID_SHAPE, load_series, prepare_pair_transition,
+                                     covariance_to_diffusion, unpack_b_matrix)
+    from Coefficients.semiparametric import estimate_sp_2d
+    from Data_processing.io import hourly_field_paths, read_field_timestamps, read_ocean_mask
+    from .data import PointDataset, data_root
+    from .feature_experiment import checksum_features
 
 DT = 1.0 / 24.0  # days
 MODELS = ('mlp', 'tcn', 'nbeats', 'nhits', 'patchtst', 'dlinear', 'tide')
@@ -52,6 +58,16 @@ def parser():
     p.add_argument('--limit-origins', type=int, default=None,
                    help='Pilot only: evenly spaced subset of validation origins; separate output directory')
     p.add_argument('--dry-run', action='store_true', help='Validate inputs; no GMM fits or writes')
+    p.add_argument('--spectral', action='store_true',
+                   help='Cache-only spectral experiment; no SP refits or neural training')
+    p.add_argument('--sp-dir', type=Path, help='Existing sde_sp directory (read-only)')
+    p.add_argument('--spectral-ranks', type=int, nargs='+', default=[1, 2, 3, 5])
+    p.add_argument('--spectral-families', nargs='+', choices=('cov','moment'),
+                   default=['cov','moment'])
+    p.add_argument('--energy-pairs', type=int, default=4,
+                   help='Number of random permutations for ensemble energy-score pair term')
+    p.add_argument('--bootstrap', type=int, default=2000,
+                   help='Paired circular block bootstrap replicates, 0 to disable')
     return p
 
 
@@ -203,6 +219,7 @@ def fit_transition(prev, curr, mask, xy, settings, origin_index, full):
 
 def init_worker(records, dataset_path, mask, xy, settings, cache):
     global _WORK
+    _load_sp_dependencies()
     _WORK = (HourlyMaps(records), PointDataset(dataset_path, samples_per_day=24),
              mask, xy, settings, Path(cache))
 
@@ -427,6 +444,7 @@ def write_csv(path, rows):
 
 
 def run(args):
+    _load_sp_dependencies()
     root=data_root(args.data_root)
     bundle=(args.experiment_dir or root/'Forecast/experiments/hourly_h336_o168_seed42').resolve()
     config=read_json(bundle/'experiment_config.json')
@@ -568,8 +586,521 @@ def run(args):
     print(f'[done] {out}',flush=True)
 
 
+# ---------------------------------------------------------------------------
+# Cache-only spectral experiment. SP drift, bins, nearest mapping and
+# Euler-Maruyama time step are identical to the existing state_AB method.
+# ---------------------------------------------------------------------------
+MARGINAL_NAMES = ('mse', 'mae', 'bias', 'crps', 'coverage90', 'width90')
+JOINT_NAMES = ('energy_score', 'variogram_score_p05', 'forecast_cross_cov',
+               'error_cross_product', 'joint_coverage90')
+
+
+def spectral_roots(coeff, bins, ranks, families):
+    """Return variants' diffusion roots and diagnostics for the valid SP cells.
+
+    SVD operates on a zero-filled *table* of fitted-cell mixed moment rates,
+    not on a local 2x2 B. Sparse cells are filled through the original nearest
+    lookup only after reconstruction. Preserve local diagonal variances for
+    cov/moment ranks; enforce PSD through the Cauchy-Schwarz bound.
+    """
+    valid = coeff['counts'] > 0
+    b = coeff['table_b'][valid].astype(float)
+    a = coeff['table_a'][valid].astype(float)
+    cov = b @ b.swapaxes(-1,-2)
+    ev, u = np.linalg.eigh(cov)
+    ev = np.maximum(ev, 0.)
+    def root(c):
+        w, v = np.linalg.eigh(c)
+        return (v * np.sqrt(np.maximum(w,0.))[:,None,:]) @ v.swapaxes(-1,-2)
+    total = ev.sum(-1)
+    frac = np.divide(ev[:,1], total, out=np.ones_like(total), where=total>0.)
+    local1 = (u * np.sqrt(ev * [0.,1.])[:,None,:]) @ u.swapaxes(-1,-2)
+    diagonal = np.sqrt(np.diagonal(cov,axis1=-2,axis2=-1))[:,:,None] * np.eye(2)
+    roots = [b, np.zeros_like(b), local1, diagonal]
+    labels = ['full','drift','local1','cross0']
+    diagnostics = []
+    def add(label, **kwargs):
+        diagnostics.append(dict(variant=label,fitted_cells=int(valid.sum()),
+            local_trace_fraction_median=None, frobenius_fraction_preclip=None,
+            psd_clipped_fraction=None, relative_frobenius_error_postclip=None,
+            postclip_table_rank=None))
+        diagnostics[-1].update(kwargs)
+    add('full',local_trace_fraction_median=1.)
+    add('drift',local_trace_fraction_median=0.)
+    add('local1',local_trace_fraction_median=float(np.median(frac)))
+    add('cross0',local_trace_fraction_median=1.)
+    cap = np.sqrt(cov[:,0,0]*cov[:,1,1])
+    spectra = {}
+    for family in families:
+        shift = DT*a[:,0]*a[:,1] if family=='moment' else np.zeros(len(a))
+        table = np.zeros(bins*bins)
+        table[valid] = cov[:,0,1]+shift
+        matrix = table.reshape(bins,bins)
+        U,s,Vt = np.linalg.svd(matrix,full_matrices=False)
+        spectra[family] = s
+        norm2 = float(s@s)
+        for r in ranks:
+            label = f'{family}{r}'
+            reconstructed = ((U[:,:r]*s[:r]) @ Vt[:r]).ravel()
+            candidate = reconstructed[valid]-shift
+            clipped = np.clip(candidate,-cap,cap)
+            c = cov.copy()
+            c[:,0,1] = c[:,1,0] = clipped
+            roots.append(root(c)); labels.append(label)
+            final_table = np.zeros_like(table)
+            final_table[valid] = clipped+shift
+            add(label,local_trace_fraction_median=1.,
+                frobenius_fraction_preclip=float(s[:r]@s[:r]/norm2) if norm2 else 1.,
+                psd_clipped_fraction=float(np.mean(np.abs(candidate)>cap+1e-10)),
+                relative_frobenius_error_postclip=float(np.linalg.norm(final_table-table)/np.sqrt(norm2)) if norm2 else 0.,
+                postclip_table_rank=int(np.linalg.matrix_rank(final_table.reshape(bins,bins))))
+    all_roots = np.full((len(roots),bins*bins,2,2),np.nan)
+    all_roots[:,valid] = np.stack(roots)
+    # After reconstruction retain exactly the old sparse cell policy.
+    return labels, all_roots[:,coeff['nearest']], diagnostics, spectra
+
+
+def spectral_cache(path, origin, date, x0, bins, min_group_size):
+    with np.load(path,allow_pickle=False) as z:
+        coeff = {k:z[k] for k in ('origin','date','counts','edges','nearest','table_a','table_b','a','b')}
+    if int(coeff['origin'])!=int(origin) or np.datetime64(coeff['date'],'h')!=date-np.timedelta64(1,'h'):
+        raise ValueError(f'Origin/date mismatch: {path}')
+    n = bins*bins
+    valid = coeff['counts']>0
+    if (valid.shape!=(n,) or not valid.any() or np.any(coeff['counts'][valid]<min_group_size)
+        or coeff['edges'].shape!=(2,bins+1) or not np.isfinite(coeff['edges']).all()
+        or np.any(np.diff(coeff['edges'],axis=1)<0)
+        or coeff['table_a'].shape!=(n,2) or coeff['table_b'].shape!=(n,2,2)
+        or not np.isfinite(coeff['table_a'][valid]).all()
+        or not np.isfinite(coeff['table_b'][valid]).all()
+        or coeff['nearest'].shape!=(n,) or coeff['nearest'].dtype.kind not in 'iu'
+        or np.any(coeff['nearest']<0) or np.any(coeff['nearest']>=n)
+        or not valid[coeff['nearest']].all()
+        or not np.array_equal(coeff['nearest'],nearest_fitted(np.flatnonzero(valid),bins))):
+        raise ValueError(f'Invalid fitted SP table: {path}')
+    ids = coeff['nearest'][bin_ids(x0,coeff['edges'],bins)]
+    if not (np.allclose(coeff['table_a'][ids],coeff['a'][-1],rtol=1e-10,atol=1e-10)
+            and np.allclose(coeff['table_b'][ids],coeff['b'][-1],rtol=1e-10,atol=1e-10)):
+        raise ValueError(f'Last observed point coefficients mismatch: {path}')
+    return coeff
+
+
+def spectral_scores(x, y, sorted_x, dispersion, energy_dispersion, w=1., nn=None):
+    """Marginal and bivariate scores per point, with sums not conditioned on y.
+    x: (point,member,channel), y: (point,channel).
+    CRPS = E|X-y| - 0.5 E|X-X'| (exact empirical ensemble).
+    ES pair term is Monte Carlo over random permutations of ensemble indices.
+    Joint metrics compare sensible and latent at one point, not spatial covariance.
+    """
+    if nn is not None:
+        x = w*x+(1.-w)*nn[:,None,:]
+        lo = w*sorted_x[0]+(1.-w)*nn
+        hi = w*sorted_x[1]+(1.-w)*nn
+    else:
+        lo,hi = sorted_x
+    dx = x-y[:,None,:]
+    mean = x.mean(axis=1)
+    err = mean-y
+    mae_ensemble = np.abs(dx).mean(axis=1)
+    inside = (lo<=y)&(y<=hi)
+    marginal = np.stack((err**2,np.abs(err),err,mae_ensemble-w*dispersion,inside,hi-lo),axis=-1)
+    # Same W/m2 units for both fluxes: no implicit standardization.
+    energy = np.sqrt(np.sum(dx*dx,axis=-1)).mean(axis=1)-w*energy_dispersion
+    vs = (np.sqrt(np.abs(y[:,0]-y[:,1])) -
+          np.sqrt(np.abs(x[:,:,0]-x[:,:,1])).mean(axis=1))**2
+    centered = x-mean[:,None,:]
+    cross = (centered[:,:,0]*centered[:,:,1]).mean(axis=1)
+    joint = np.stack((energy,vs,cross,err[:,0]*err[:,1],inside.all(axis=-1)),axis=-1)
+    return mean, marginal.mean(axis=0), joint.mean(axis=0)
+
+
+def spectral_one(job):
+    path, origin, date, x0, target, nn, weights, settings = job
+    bins, members, hmax = settings['bins'],settings['members'],settings['hours']
+    coeff = spectral_cache(path,origin,date,x0,bins,settings['min_group_size'])
+    labels, roots, diag, spectra = spectral_roots(coeff,bins,settings['ranks'],settings['families'])
+    nv, npnt, nm = len(labels),len(x0),len(nn)
+    rng = np.random.default_rng(np.random.SeedSequence([settings['seed'],int(origin)]))
+    noise = rng.standard_normal((hmax,npnt,members//2,2))
+    noise = np.concatenate((noise,-noise),axis=2)
+    # A separate RNG keeps the old noise stream bit-for-bit unchanged.
+    erng = np.random.default_rng(np.random.SeedSequence([settings['seed'],int(origin),991]))
+    permutations = [erng.permutation(members) for _ in range(settings['energy_pairs'])]
+    sorted_coef = (2*np.arange(members)+1-members)/(members**2)
+    a = coeff['table_a'][coeff['nearest']]
+    x = np.broadcast_to(x0[None,:,None,:],(nv,npnt,members,2)).copy().astype(float)
+    means = np.empty((nv,npnt,2,hmax))
+    bounds = np.empty((nv,2,npnt,2,hmax))
+    marginal = np.empty((nv,nm+1,hmax,2,len(MARGINAL_NAMES)),dtype=np.float32)
+    joint = np.empty((nv,nm+1,hmax,len(JOINT_NAMES)),dtype=np.float32)
+    fallback = np.empty((nv,hmax,2),dtype=np.float32)
+    vid = np.arange(nv)[:,None,None]
+    qpos = np.array([.05,.95])*(members-1)
+    qlo = np.floor(qpos).astype(int); qhi = np.ceil(qpos).astype(int)
+    for k in range(hmax):
+        ids = bin_ids(x,coeff['edges'],bins)
+        outside = np.any((x<coeff['edges'][:,0])|(x>coeff['edges'][:,-1]),axis=-1)
+        fallback[:,k,0] = (ids!=coeff['nearest'][ids]).mean((1,2))
+        fallback[:,k,1] = outside.mean((1,2))
+        x += a[ids]*DT
+        x += np.einsum('...ij,...j->...i',roots[vid,ids],noise[k][None])*np.sqrt(DT)
+        if not np.isfinite(x).all():
+            raise FloatingPointError(f'Nonfinite ensemble at {origin}, lead {k+1}')
+        y = target[...,k]
+        for j in range(nv):
+            xx = x[j]
+            xs = np.sort(xx,axis=1)
+            q = (xs[:,qlo,:]*(qhi-qpos+ (qlo==qhi))[None,:,None] +
+                 xs[:,qhi,:]*(qpos-qlo)[None,:,None]).transpose(1,0,2)
+            bounds[j,...,k] = q
+            dispersion = np.einsum('pmc,m->pc',xs,sorted_coef)
+            # O(member * number of permutations), rather than O(member^2).
+            ed = np.zeros(npnt)
+            for perm in permutations:
+                dif = xx-xx[:,perm,:]
+                ed += np.sqrt(np.sum(dif*dif,axis=-1)).mean(axis=1)
+            ed *= .5/len(permutations)
+            mean, marginal[j,0,k],joint[j,0,k] = spectral_scores(xx,y,q,dispersion,ed)
+            means[j,...,k] = mean
+            for m in range(nm):
+                _,marginal[j,m+1,k],joint[j,m+1,k] = spectral_scores(
+                    xx,y,q,dispersion,ed,w=weights[m,k],nn=nn[m,...,k])
+    return means,bounds,marginal,joint,fallback,diag,spectra
+
+
+def spectral_bundle(args):
+    if args.experiment_dir:
+        return args.experiment_dir.resolve()
+    root = args.data_root or Path(os.environ.get('OCEAN_DATA_ROOT',Path.cwd()))
+    suffix = Path('Forecast/experiments/hourly_h336_o168_seed42')
+    candidates = [root/suffix,root/'DATA'/suffix]
+    found = [p.resolve() for p in candidates if (p/'experiment_config.json').is_file()]
+    if len(found)!=1:
+        raise FileNotFoundError('Specify --experiment-dir with the exact existing hourly_h336_o168_seed42 directory')
+    return found[0]
+
+
+def spectral_read_forecast(path, model, config, split, origin, dates):
+    meta = read_json(path.with_name('metrics.json'))
+    checks = dict(model=model,split=split,target_mode='raw',calendar_features=True,
+        feature_set='flux',points=config['point_ids'],samples_per_day=24,
+        input_length=config['input_length'],horizon=config['horizon'],eval_stride=config['eval_stride'],
+        feature_dataset_fingerprint=config['features_sha256'],n_origins=len(origin))
+    for k,v in checks.items():
+        if meta.get(k)!=v:
+            raise ValueError(f'Metadata mismatch ({k}): {path}')
+    with np.load(path,allow_pickle=False) as z:
+        d = {k:z[k] for k in ('prediction','target','persistence','seasonal_ar1','seasonal_climatology','origins','dates')}
+    if not np.array_equal(d['origins'],origin) or not np.array_equal(d['dates'],dates):
+        raise ValueError(f'Origin/date mismatch: {path}')
+    shape = (len(origin),len(config['point_ids']),2,config['horizon'])
+    for k in ('prediction','target','persistence','seasonal_ar1','seasonal_climatology'):
+        if d[k].shape!=shape or not np.isfinite(d[k]).all():
+            raise ValueError(f'Invalid {k}: {path}')
+    if not np.array_equal(d['persistence'],np.broadcast_to(d['persistence'][...,:1],shape)):
+        raise ValueError(f'Persistence is not constant: {path}')
+    return d
+
+
+def spectral_weights(params,hmax):
+    h,w = int(params['hours']),float(params['weight'])
+    if h<2 or h>hmax or not 0<=w<=1:
+        raise ValueError(f'Invalid saved state_AB selection: {params}')
+    weights = np.zeros(hmax)
+    weights[:h] = w*np.maximum(0.,1.-np.arange(h)/(h-1))
+    return weights
+
+
+def spectral_summary(marg,joint,labels,models,groups):
+    summary, per_lead = [], []
+    def row(j,m,sub,take,h,exact,channel):
+        sl = slice(h-1,h) if exact else slice(None,h)
+        a = marg[j,m,take,sl].mean(axis=(0,1))
+        v = joint[j,m,take,sl].mean(axis=(0,1))
+        aa = a.mean(0) if channel=='both' else a[('sensible','latent').index(channel)]
+        md = dict(zip(MARGINAL_NAMES,map(float,aa)))
+        md['rmse'] = float(np.sqrt(md.pop('mse')))
+        jd = dict(zip(JOINT_NAMES,map(float,v))) if channel=='both' else {k:None for k in JOINT_NAMES}
+        return dict(model=models[m],variant=labels[j],subset=sub,n_origins=len(take),
+                    hours=h,channel=channel,**md,**jd)
+    for sub,take in groups:
+        if not len(take): continue
+        for j in range(len(labels)):
+            for m in range(len(models)):
+                for h in range(1,marg.shape[3]+1):
+                    for ch in ('both','sensible','latent'):
+                        if h in (1,3,6,12,24):
+                            summary.append(row(j,m,sub,take,h,False,ch))
+                        per_lead.append(row(j,m,sub,take,h,True,ch))
+    return summary,per_lead
+
+
+def spectral_point_results(labels,models,means,nn,target,sar,params,groups,cal,hold,settings,split,prior):
+    rows, detail, selected, grid = [], [], {}, []
+    for m,model in enumerate(models):
+        selected[model] = {}
+        def add(variant,policy,p,pms):
+            for sub,take in groups:
+                if not len(take): continue
+                for period,values in score(p,target,nn[m],sar,take).items():
+                    rows.append(dict(model=model,variant=variant,policy=policy,subset=sub,n_origins=len(take),
+                                     period=period,**pms,**values))
+            e = ((p[hold,...,:24]-target[hold,...,:24])**2).mean((0,3))
+            base = ((nn[m,hold,...,:24]-target[hold,...,:24])**2).mean((0,3))
+            for i,name in enumerate(settings['point_ids']):
+                for c,ch in enumerate(('sensible','latent')):
+                    detail.append(dict(model=model,variant=variant,policy=policy,point=name,channel=ch,
+                        rmse24=float(np.sqrt(e[i,c])),skill_vs_nn=None if not base[i,c] else float(1-e[i,c]/base[i,c])))
+        add('nn','baseline',nn[m],dict(hours=0,weight=0.))
+        add('sar','baseline',sar,dict(hours=0,weight=0.))
+        for j,label in enumerate(labels):
+            add(label,'fixed',blend(nn[m],means[j],**params[model]),params[model])
+            if split=='val':
+                pp, candidates = tune(nn[m],means[j],target,cal,settings)
+                grid.extend(dict(model=model,variant=label,**c) for c in candidates)
+            elif prior is not None:
+                pp = prior[model][label]
+            else:
+                continue
+            selected[model][label] = pp
+            add(label,'retuned',blend(nn[m],means[j],**pp),pp)
+    return rows,detail,selected,grid
+
+
+def spectral_bootstrap(marg,joint,labels,models,hold,settings):
+    n=len(hold)
+    # Daily releases. Circular resampling of contiguous 14-day blocks.
+    if n<28 or settings['bootstrap']==0 or settings['limit_origins'] is not None:
+        return []
+    rng=np.random.default_rng(np.random.SeedSequence([settings['seed'],813]))
+    block=14
+    ix=(rng.integers(0,n,(settings['bootstrap'],(n+block-1)//block,1))+np.arange(block))%n
+    ix=ix.reshape(settings['bootstrap'],-1)[:,:n]
+    series = {'mse24':marg[...,0].mean(axis=(3,4)),
+              'crps24':marg[...,3].mean(axis=(3,4)),
+              'energy24':joint[...,0].mean(axis=3),
+              'variogram24':joint[...,1].mean(axis=3)}
+    rows=[]
+    for metric,a in series.items():
+        for m,model in enumerate(models):
+            ref=a[0,m,hold].astype(float)
+            ref_b=ref[ix].mean(1)
+            for j,label in enumerate(labels):
+                val=a[j,m,hold].astype(float)
+                delta=val[ix].mean(1)-ref_b
+                lo,hi=np.quantile(delta,[.025,.975])
+                rows.append(dict(model=model,variant=label,metric=metric,reference='full',n_origins=n,
+                    block_days=block,replicates=settings['bootstrap'],delta=float(val.mean()-ref.mean()),
+                    lower95=float(lo),upper95=float(hi),
+                    relative_delta_pct=float(100*(val.mean()-ref.mean())/ref.mean()) if ref.mean()!=0 else None))
+    return rows
+
+
+def run_spectral(args):
+    bundle=spectral_bundle(args)
+    sp=(args.sp_dir or bundle/'sde_sp').resolve()
+    split=args.split
+    config=read_json(bundle/'experiment_config.json')
+    old=read_json(sp/'config.json')
+    if (old.get('estimator')!='SP' or old.get('limit_origins') is not None
+        or old['dt_days']!=DT or config['samples_per_day']!=24 or config['feature_set']!='flux'
+        or old['features_sha256']!=config['features_sha256']
+        or old['point_ids']!=config['point_ids'] or old['input_length']!=config['input_length']
+        or old['horizon']!=config['horizon'] or old['split_boundaries']!=config['split']
+        or config['eval_stride']!=24):
+        raise ValueError('SP cache is not the matching full hourly raw_calendar experiment')
+    ranks=sorted(set(args.spectral_ranks)); families=list(dict.fromkeys(args.spectral_families))
+    if (not ranks or min(ranks)<1 or max(ranks)>=old['bins'] or args.members<2 or args.members%2
+        or args.workers<1 or args.seed<0 or args.energy_pairs<1 or args.bootstrap<0
+        or max(old['correction_hours'])!=24 or config['horizon']<24):
+        raise ValueError('Invalid spectral settings (use ranks 1..bins-1, full is tested separately; even members)')
+    outroot=(args.output_dir or bundle/('sde_sp_spectral_pilot' if args.limit_origins else 'sde_sp_spectral')).resolve()
+    if outroot==sp or sp in outroot.parents or outroot==bundle:
+        raise ValueError('Choose a separate output directory, not the SP input or experiment directory')
+    out=outroot/'analysis'/split
+    oldout=sp/'analysis'/split
+    settings=dict(version=1,estimator='SP cache only',split=split,bins=old['bins'],
+        min_group_size=old['min_group_size'],members=args.members,seed=args.seed,hours=24,ranks=ranks,
+        families=families,energy_pairs=args.energy_pairs,bootstrap=args.bootstrap,
+        limit_origins=args.limit_origins,point_ids=config['point_ids'],features_sha256=config['features_sha256'],
+        correction_hours=old['correction_hours'],weights=old['weights'])
+    with np.load(oldout/'sde_forecasts.npz',allow_pickle=False) as z:
+        origin=z['origins']; dates=z['dates'].astype('datetime64[h]')
+        cal0=z['calibration_indices']; hold0=z['holdout_indices']
+        j=list(z['methods']).index('state'); k=list(z['kinds']).index('AB')
+        archived=z['prediction'][j,k].copy()
+    sb=config['split']; h=config['horizon']
+    expected=np.arange(max(config['input_length']-1,sb[split+'_start']-1),sb[split+'_end']-h,config['eval_stride'])
+    expected_dates=np.datetime64(config['dates_start'],'h')+(expected+1).astype('timedelta64[h]')
+    if not np.array_equal(origin,expected) or not np.array_equal(dates,expected_dates):
+        raise ValueError('SP archive origins/dates do not match experiment config')
+    if split=='val':
+        mid=len(origin)//2; expected_hold=np.arange(mid,len(origin))
+        expected_cal=np.flatnonzero(origin+h<=origin[mid])
+    else:
+        expected_hold=np.arange(len(origin)); expected_cal=np.empty(0,dtype=int)
+    if not np.array_equal(cal0,expected_cal) or not np.array_equal(hold0,expected_hold):
+        raise ValueError('Archived calibration/holdout differs from original purged split')
+    take=np.arange(len(origin))
+    if args.limit_origins is not None:
+        if split!='val' or not 4<=args.limit_origins<len(take):
+            raise ValueError('Pilot requires 4+ validation origins, fewer than the full run')
+        take=take[np.linspace(0,len(take)-1,args.limit_origins,dtype=int)]
+    cal=np.flatnonzero(np.isin(take,cal0)); hold=np.flatnonzero(np.isin(take,hold0))
+    if split=='val' and (not len(cal) or not len(hold)):
+        raise ValueError('Pilot must include calibration and holdout')
+    groups=[('calibration',cal),('holdout' if split=='val' else 'test',hold)]
+    models=list(dict.fromkeys(args.models))
+    settings['models']=models
+    ref=None; preds=[]; params={}
+    import time
+    for model in models:
+        d=spectral_read_forecast(evaluation_path(bundle,model,split),model,config,split,origin,dates)
+        if ref is None: ref={k:v for k,v in d.items() if k!='prediction'}
+        else: check_support(ref,d)
+        preds.append(d['prediction'][take].astype(float)); del d
+        params[model]=read_json(sp/'analysis/val'/model/'selection.json')['state_AB']
+    weights=np.stack([spectral_weights(params[m],24) for m in models])
+    settings['fixed_state_ab_selection']=params
+    nn=np.stack(preds); del preds
+    target=ref['target'][take].astype(float); sar=ref['seasonal_ar1'][take].astype(float)
+    x0=ref['persistence'][take,...,0].astype(float)
+    origin=origin[take]; dates=dates[take]; archived=archived[take]; del ref
+    paths=[sp/'cache'/split/f'{int(o)}.npz' for o in origin]
+    missing=[p for p in paths if not p.is_file()]
+    if missing: raise FileNotFoundError(f'Missing {len(missing)} SP cache files; first: {missing[0]} (no automatic refit)')
+    # Validate all cache entries in dry-run; repeat the validation in workers.
+    labels=None
+    for i in range(len(paths)):
+        coeff=spectral_cache(paths[i],origin[i],dates[i],x0[i],old['bins'],old['min_group_size'])
+        if labels is None: labels=spectral_roots(coeff,old['bins'],ranks,families)[0]
+    print(f'[spectral] {len(origin)} origins: cal={len(cal)} holdout/test={len(hold)}; {len(labels)} variants; {args.members} members',flush=True)
+    print(f'[spectral] models={models}; output={out}; workers={args.workers}',flush=True)
+    if args.dry_run:
+        print('[dry-run] Forecast support, SP archive, every selected cache and saved weights OK. No output written.',flush=True)
+        return
+    # Bind restart files to the exact code, chosen origins and input data.
+    digest=hashlib.sha256()
+    for a0 in (origin,dates.astype('int64'),x0,target,sar,nn,archived):
+        digest.update(memoryview(np.ascontiguousarray(a0)).cast('B'))
+    for path in paths:
+        digest.update(path.read_bytes())
+    settings['input_sha256']=digest.hexdigest()
+    settings['script_sha256']=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    out.mkdir(parents=True,exist_ok=True)
+    bind_config(out/'config.json',settings)
+    restart=outroot/'work_cache'/split; restart.mkdir(parents=True,exist_ok=True)
+    bind_config(restart/'config.json',settings)
+    # A stale complete marker should never describe a partially rerun experiment.
+    (out/'manifest.json').unlink(missing_ok=True)
+    checkpoints=[restart/f'{int(o)}.npz' for o in origin]
+    pending=[i for i,path in enumerate(checkpoints) if not path.is_file()]
+    print(f'[restart] {len(origin)-len(pending)} completed origins, {len(pending)} remaining',flush=True)
+    jobs=((paths[i],int(origin[i]),dates[i],x0[i],target[i,...,:24],nn[:,i,...,:24],weights,settings)
+          for i in pending)
+    start=time.monotonic()
+    pool=None
+    if args.workers==1 or not pending: results=iter(map(spectral_one,jobs))
+    else:
+        pool=ProcessPoolExecutor(max_workers=args.workers)
+        results=iter(pool.map(spectral_one,jobs,chunksize=1))
+    means=[]; bounds=[]; marg=[]; joint=[]; fallback=[]; diagnostics=[]; spectra=[]
+    maxdiff=0.
+    try:
+        pending_set=set(pending)
+        for i,checkpoint in enumerate(checkpoints):
+            if i in pending_set:
+                mu,q,ma,jo,fa,di,se=next(results)
+            else:
+                with np.load(checkpoint,allow_pickle=False) as z:
+                    mu,q,ma,jo,fa=(z[k] for k in ('mean','quantiles','marginal','joint','fallback'))
+                    di=json.loads(str(z['diagnostics']))
+                    se={k:np.asarray(v) for k,v in json.loads(str(z['spectra'])).items()}
+            if args.members==old['members'] and args.seed==old['seed']:
+                maxdiff=max(maxdiff,float(np.max(np.abs(mu[0]-archived[i]))))
+                if not np.allclose(mu[0],archived[i],rtol=2e-6,atol=2e-4):
+                    raise ValueError(f'Full state_AB failed archive reproduction for origin {origin[i]} (max diff {maxdiff})')
+            if i in pending_set:
+                write_npz(checkpoint,mean=mu,quantiles=q,marginal=ma,joint=jo,fallback=fa,
+                          diagnostics=np.asarray(json.dumps(di,allow_nan=False)),
+                          spectra=np.asarray(json.dumps({k:v.tolist() for k,v in se.items()},allow_nan=False)))
+            means.append(mu.astype(np.float32)); bounds.append(q.astype(np.float32))
+            marg.append(ma); joint.append(jo); fallback.append(fa)
+            diagnostics.extend(dict(origin=int(origin[i]),date=str(dates[i]),**row) for row in di)
+            spectra.extend(dict(origin=int(origin[i]),date=str(dates[i]),family=f,mode=k+1,singular_value=float(s))
+                           for f,ss in se.items() for k,s in enumerate(ss))
+            if i==0 or (i+1)%10==0 or i+1==len(origin):
+                elapsed=time.monotonic()-start
+                print(f'[spectral] {i+1}/{len(origin)}; {elapsed:.1f}s elapsed',flush=True)
+    finally:
+        if pool: pool.shutdown(cancel_futures=True)
+    # [variant, origin, point, channel, lead]
+    means=np.stack(means,axis=1); bounds=np.stack(bounds,axis=2)
+    # [variant, standalone/model, origin, lead, channel, metric]; joint omits channel.
+    marg=np.stack(marg,axis=2); joint=np.stack(joint,axis=2)
+    fallback=np.stack(fallback,axis=1)
+    forecast_models=['standalone',*models]
+    summary,lead=spectral_summary(marg,joint,labels,forecast_models,groups)
+    # Point-mass controls make distributional scores comparable even for NN/SAR.
+    # Their intervals have zero width, not estimated 90% uncertainty.
+    def point_marg_joint(pred):
+        y=target[...,:24]; p=pred[...,:24]; e=p-y
+        marg0=np.stack((e**2,np.abs(e),e,np.abs(e),e==0,np.zeros_like(e)),axis=-1).mean(axis=1).transpose(0,2,1,3)
+        joint0=np.stack((np.sqrt(np.sum(e*e,axis=2)),
+                         (np.sqrt(np.abs(y[:,:,0]-y[:,:,1]))-np.sqrt(np.abs(p[:,:,0]-p[:,:,1])))**2,
+                         np.zeros_like(e[:,:,0]),e[:,:,0]*e[:,:,1],(e==0).all(axis=2)),axis=-1).mean(axis=1)
+        return marg0[None,None],joint0[None,None]
+    for name,label,pred in [('standalone','persistence',np.broadcast_to(x0[...,None],target.shape)),('standalone','sar',sar), *[(m,'nn',nn[i]) for i,m in enumerate(models)]]:
+        a0,j0=point_marg_joint(pred)
+        su,le=spectral_summary(a0,j0,[label],[name],groups)
+        summary.extend(su); lead.extend(le)
+    write_csv(out/'probabilistic_summary.csv',summary)
+    write_csv(out/'probabilistic_per_lead.csv',lead)
+    write_csv(out/'spectral_diagnostics.csv',diagnostics)
+    write_csv(out/'singular_values.csv',spectra)
+    write_csv(out/'bootstrap_vs_full.csv',spectral_bootstrap(marg,joint,labels,forecast_models,hold,settings))
+    prior_path=outroot/'analysis/val/retuned_selection.json'
+    prior=None
+    if split=='test' and prior_path.is_file():
+        valconfig=read_json(prior_path.with_name('config.json'))
+        for key in ('ranks','families','members','seed','features_sha256','models'):
+            if valconfig[key]!=settings[key] or valconfig['limit_origins'] is not None:
+                raise ValueError('Spectral validation selection differs from test configuration')
+        prior=read_json(prior_path)
+    rows,detail,selection,grid=spectral_point_results(labels,models,means.astype(float),nn,target,sar,params,
+                                                       groups,cal,hold,settings,split,prior)
+    write_csv(out/'hybrid_summary.csv',rows)
+    write_csv(out/'hybrid_per_point.csv',detail)
+    if grid: write_csv(out/'retuned_calibration_grid.csv',grid)
+    if split=='val': write_json(out/'retuned_selection.json',selection)
+    write_npz(out/'spectral_forecasts.npz',variants=np.asarray(labels),models=np.asarray(models),
+        prediction=means,ab_quantiles=bounds,quantile_levels=np.array([.05,.95]),
+        target=target[...,:24].astype(np.float32),nn_prefix=nn[...,:24].astype(np.float32),
+        origins=origin,dates=dates,calibration_indices=cal,holdout_indices=hold,
+        fixed_weights=weights,sparse_outside_fractions=fallback)
+    write_npz(out/'per_origin_scores.npz',variants=np.asarray(labels),models=np.asarray(forecast_models),
+        origins=origin,dates=dates,calibration_indices=cal,holdout_indices=hold,
+        marginal_names=np.asarray(MARGINAL_NAMES),joint_names=np.asarray(JOINT_NAMES),
+        marginal=marg,joint=joint)
+    write_json(out/'manifest.json',dict(settings=settings,variants=labels,n_origins=len(origin),
+        calibration_count=len(cal),holdout_count=len(hold),completed=True,
+        full_reproduction_max_abs_diff=maxdiff if args.members==old['members'] and args.seed==old['seed'] else None,
+        fixed_hybrid_ensemble='each member = (1-w)*NN + w*SDE; deterministic NN, not calibrated intervals',
+        retuned='deterministic means only; original calibration grid; no holdout tuning',
+        moment='SP mixed second moment rate C12 + dt*A1*A2; not raw empirical moment',
+        sparse='zero-filled unfitted cells in SVD; original nearest valid cell after reconstruction',
+        psd='clip mixed covariance to +/-sqrt(C11*C22); postclip table may not have requested rank',
+        probability='CRPS exact empirical; ES permutation approximation; variogram p=0.5 one unordered pair',
+        covariance='forecast_cross_cov vs error_cross_product are calibration diagnostics, not proper scores',
+        bootstrap='paired circular 14-release blocks, descriptive unadjusted intervals; validation is exploratory',
+        axes='spectral_forecasts prediction: variant,origin,point,channel,lead; quantiles: variant,quantile,origin,point,channel,lead',
+        score_axes='marginal: variant,model incl standalone,origin,lead,channel,metric; joint: variant,model,origin,lead,metric'))
+    print(f'[done] Archive only {outroot/"analysis"}',flush=True)
+
+
 def main(argv=None):
-    return run(parser().parse_args(argv))
+    args = parser().parse_args(argv)
+    return run_spectral(args) if args.spectral else run(args)
 
 
 if __name__=='__main__':

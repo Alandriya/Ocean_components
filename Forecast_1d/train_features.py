@@ -1,4 +1,4 @@
-"""Train multivariate-history, two-target 60->14 point forecasters.
+"""Train multivariate-history, two-target point forecasters.
 
 This is deliberately separate from legacy train.py to preserve prior flux-only
 models, results, checkpoint semantics and SAR-residual experiments.
@@ -18,7 +18,9 @@ import numpy as np
 from .feature_experiment import (FEATURE_SETS, MODEL_NAMES, TARGET_MODES,
                                   FeatureExperiment, PointTransform, base_folder,
                                   experiment_variant, prepare_experiment_bundle,
-                                  CALENDAR_FEATURE_NAMES, save_json, set_seed, torch_device)
+                                  CALENDAR_FEATURE_NAMES, save_json, set_seed, torch_device,
+                                  add_window_arguments, resolve_window_lengths, audit_windows,
+                                  contiguous_window_views)
 from .experiment import select_points
 
 
@@ -39,8 +41,10 @@ def build_parser():
     p.add_argument("--period", default="1979-2026")
     p.add_argument("--train-stride", type=int, default=1)
     p.add_argument("--eval-stride", type=int, default=1)
-    p.add_argument("--in-len", type=int, default=60, help="History length in observations")
-    p.add_argument("--out-len", type=int, default=14)
+    add_window_arguments(p)
+    p.add_argument("--preflight", action="store_true", help="Audit prepared data, windows and SAR; no training")
+    p.add_argument("--loss-weighting", choices=("normalized", "physical"), default="normalized",
+                   help="Normalized MSE (legacy) or proportional to pooled physical MSE")
     p.add_argument("--val-days", type=int, default=730)
     p.add_argument("--test-days", type=int, default=365)
     p.add_argument("--climatology-radius", type=int, default=15)
@@ -68,7 +72,7 @@ def build_parser():
     return p
 
 
-def _batched_score(model, x, y, device, size, amp, future_calendar=None):
+def _batched_score(model, x, y, device, size, amp, future_calendar=None, loss_weights=None):
     """Compute batched validation MSE, optionally conditioning on known future calendar."""
     import torch
     model.eval()
@@ -83,17 +87,24 @@ def _batched_score(model, x, y, device, size, amp, future_calendar=None):
                                 enabled=amp and device.type == "cuda"):
                 pred = (model(xb, cb) if cb is not None else model(xb)).float()
             yb = torch.as_tensor(y[start:start+size]).to(device)
-            err = pred - yb
-            errors += err.square().sum().item()
+            if pred.shape != yb.shape:
+                raise ValueError(f"Validation output shape {pred.shape}, expected {yb.shape}")
+            err = (pred - yb).square()
+            if loss_weights is not None:
+                err = err * loss_weights
+            errors += err.sum().item()
             n += err.numel()
-    return float(errors / n)
+    score = float(errors / n)
+    if not np.isfinite(score):
+        raise FloatingPointError("Nonfinite validation MSE")
+    return score
 
 
 def train_one(exp, args, point_id, root):
     """Train one for the train features workflow."""
     import torch
     from torch.utils.data import DataLoader, TensorDataset
-    from .models.neural import build_model, default_config
+    from .models.neural import build_model, default_config, tcn_receptive_field
 
     point_idx = exp.point_ids.index(point_id)
     tr = PointTransform(exp, point_idx, args.feature_set, args.target_mode,
@@ -103,19 +114,10 @@ def train_one(exp, args, point_id, root):
     train_origins, val_origins = split.origins("train"), split.origins("val")
     calendar_train = calendar_val = None
     if exp.samples_per_day == 24:
-        if not len(train_origins) or not len(val_origins):
-            raise ValueError("Empty train/validation origin set")
-        # Overlapping hourly windows are views, not enormous copied arrays.
-        x_views = torch.from_numpy(tr.x_norm).unfold(0, args.in_len, 1).transpose(1, 2)
-        y_views = torch.from_numpy(tr.y_norm).unfold(0, args.out_len, 1).transpose(1, 2)
-        x_train = x_views[train_origins[0]-args.in_len+1:train_origins[-1]-args.in_len+2:split.train_stride]
-        y_train = y_views[train_origins[0]+1:train_origins[-1]+2:split.train_stride]
-        x_val = x_views[val_origins[0]-args.in_len+1:val_origins[-1]-args.in_len+2:split.eval_stride]
-        y_val = y_views[val_origins[0]+1:val_origins[-1]+2:split.eval_stride]
-        if tr.use_calendar_features:
-            c_views = torch.from_numpy(tr.calendar_features).unfold(0, args.out_len, 1).transpose(1, 2)
-            calendar_train = c_views[train_origins[0]+1:train_origins[-1]+2:split.train_stride]
-            calendar_val = c_views[val_origins[0]+1:val_origins[-1]+2:split.eval_stride]
+        x_train, y_train, calendar_train = contiguous_window_views(
+            tr, train_origins, args.in_len, args.out_len, split.train_stride)
+        x_val, y_val, calendar_val = contiguous_window_views(
+            tr, val_origins, args.in_len, args.out_len, split.eval_stride)
     else:
         x_train, y_train = tr.windows(train_origins, args.in_len, args.out_len)
         x_val, y_val = tr.windows(val_origins, args.in_len, args.out_len)
@@ -127,7 +129,14 @@ def train_one(exp, args, point_id, root):
             raise ValueError(f"Nonfinite train/validation windows in {point_id}")
     set_seed(args.seed + point_idx)
     device = torch_device(args.device)
-    config = default_config(args.model, hidden_size=args.hidden_size, dropout=args.dropout)
+    config = default_config(args.model, hidden_size=args.hidden_size, dropout=args.dropout,
+                            input_length=args.in_len if exp.samples_per_day == 24 else None)
+    loss_weights = None
+    if args.loss_weighting == "physical":
+        weights = tr.y_scale ** 2
+        loss_weights = torch.as_tensor(weights / weights.mean(), dtype=torch.float32, device=device)
+    if args.model == "tcn":
+        print(f"[TCN] receptive_field={tcn_receptive_field(config['kernel_size'], config['dilations'])}, input={args.in_len}", flush=True)
     model = build_model(
         args.model, args.in_len, args.out_len, config,
         input_channels=x_train.shape[2],
@@ -149,6 +158,9 @@ def train_one(exp, args, point_id, root):
     existing = [name for name in ("best.pt", "last.pt", "train_metadata.json") if (dest/name).exists()]
     if existing and not args.overwrite:
         raise FileExistsError(f"{dest} has existing {existing}; specify another --run-id or --overwrite")
+    # A previous metadata file must never make interrupted retraining look complete.
+    if args.overwrite:
+        (dest / "train_metadata.json").unlink(missing_ok=True)
     best_loss = float("inf")
     best_epoch = 0
     bad_epochs = 0
@@ -180,7 +192,10 @@ def train_one(exp, args, point_id, root):
                        "grad_clip": args.grad_clip, "seed": args.seed + point_idx,
                        "amp_bf16": bool(args.amp)},
         "created_utc": datetime.now(timezone.utc).isoformat(),
-        "selection_metric": "validation_normalized_mse",
+        "selection_metric": "validation_normalized_mse" if loss_weights is None else "validation_physical_mse_scaled",
+        "loss_weighting": args.loss_weighting,
+        "channel_loss_weights": [1.0, 1.0] if loss_weights is None else loss_weights.cpu().tolist(),
+        "tcn_receptive_field": tcn_receptive_field(config["kernel_size"], config["dilations"]) if args.model == "tcn" else None,
         "point_order": list(exp.point_ids),
     }
     for epoch in range(1, args.epochs+1):
@@ -198,7 +213,10 @@ def train_one(exp, args, point_id, root):
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
                                 enabled=args.amp and device.type == "cuda"):
                 pred = model(xb, cb) if cb is not None else model(xb)
-                loss = (pred.float() - yb).square().mean()
+                if pred.shape != yb.shape:
+                    raise ValueError(f"Training output shape {pred.shape}, expected {yb.shape}")
+                squared = (pred.float() - yb).square()
+                loss = (squared if loss_weights is None else squared * loss_weights).mean()
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Nonfinite loss: point={point_id}, epoch={epoch}")
             loss.backward()
@@ -210,7 +228,7 @@ def train_one(exp, args, point_id, root):
         train_mse = epoch_error / epoch_count
         val_mse = _batched_score(
             model, x_val, y_val, device, args.batch_size, args.amp,
-            future_calendar=calendar_val,
+            future_calendar=calendar_val, loss_weights=loss_weights,
         )
         improved = (val_mse < best_loss)
         meaningful = val_mse < (best_loss - args.min_delta)
@@ -249,6 +267,7 @@ def train_one(exp, args, point_id, root):
 
 def run(args):
     """Run the train features workflow using its configured options."""
+    args.in_len, args.out_len = resolve_window_lengths(args.samples_per_day, args.in_len, args.out_len)
     if min(args.in_len, args.out_len, args.epochs, args.batch_size, args.patience) <= 0:
         raise ValueError("Window sizes, epochs, batch size and patience must be positive")
     if not 0 < args.lr_factor < 1:
@@ -261,6 +280,70 @@ def run(args):
                             period_label=getattr(args, "period", "1979-2026"),
                             train_stride=getattr(args, "train_stride", 1),
                             eval_stride=getattr(args, "eval_stride", 1))
+    if args.preflight:
+        import json
+        from .models.baselines import fit_seasonal, forecast_seasonal
+        report = audit_windows(exp)
+        ids = select_points(exp.point_ids, args.points)
+        for point in ids:
+            tr = PointTransform(exp, exp.point_ids.index(point), args.feature_set,
+                                args.target_mode, args.climatology_radius, args.calendar_features)
+            for name in ("train", "val", "test"):
+                origins = exp.split.origins(name)[[0, -1]]
+                x, y = tr.windows(origins, args.in_len, args.out_len)
+                np.testing.assert_allclose(tr.unscale(y, origins),
+                    tr.y_raw[origins[:, None] + np.arange(1, args.out_len+1)], rtol=1e-5, atol=1e-4)
+        climate, phi = fit_seasonal(exp.features.targets, exp.features.dates,
+                                   exp.split.train_end, args.climatology_radius)
+        sar = forecast_seasonal(exp.features.targets, exp.features.dates,
+                                exp.split.origins("val")[:1], args.out_len, climate, phi)
+        if not np.isfinite(sar).all():
+            raise ValueError("Nonfinite SAR prediction")
+        report.update(feature_set=args.feature_set, target_mode=args.target_mode,
+                      calendar_features=args.calendar_features,
+                      sar_climatology_shape=list(climate.shape), sar_phi=phi.tolist())
+        try:
+            import torch
+        except ImportError:
+            report["neural_smoke_test"] = "skipped: PyTorch unavailable"
+        else:
+            from .models.neural import build_model, default_config, tcn_receptive_field
+            torch.set_num_threads(min(4, torch.get_num_threads()))
+            set_seed(args.seed)
+            point = ids[0]
+            tr = PointTransform(exp, exp.point_ids.index(point), args.feature_set,
+                                args.target_mode, args.climatology_radius, args.calendar_features)
+            for name in ("train", "val", "test"):
+                contiguous_window_views(tr, exp.split.origins(name), args.in_len, args.out_len,
+                                        exp.split.train_stride if name == "train" else exp.split.eval_stride)
+            origins = exp.split.origins("train")[:2]
+            x, y = tr.windows(origins, args.in_len, args.out_len)
+            xb, yb = torch.from_numpy(x), torch.from_numpy(y)
+            future = tr.future_calendar(origins, args.out_len)
+            cb = torch.from_numpy(future) if future is not None else None
+            checks = {}
+            for name in MODEL_NAMES:
+                if name == "gru":  # not in the seven-model launcher
+                    continue
+                config = default_config(name, input_length=args.in_len if exp.samples_per_day == 24 else None,
+                                        hidden_size=args.hidden_size, dropout=args.dropout)
+                model = build_model(name, args.in_len, args.out_len, config,
+                                    input_channels=x.shape[-1],
+                                    calendar_channels=len(CALENDAR_FEATURE_NAMES) if cb is not None else 0)
+                pred = model(xb, cb) if cb is not None else model(xb)
+                if pred.shape != yb.shape or not torch.isfinite(pred).all():
+                    raise ValueError(f"{name}: invalid neural forward-pass output")
+                (pred-yb).square().mean().backward()
+                if not all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None):
+                    raise ValueError(f"{name}: nonfinite gradient")
+                checks[name] = {"output_shape": list(pred.shape), "backward": "ok"}
+                if name == "tcn":
+                    checks[name]["receptive_field"] = tcn_receptive_field(config["kernel_size"], config["dilations"])
+            report["neural_smoke_test"] = checks
+        if args.experiment_dir is not None:
+            save_json(args.experiment_dir / "data_audit.json", report)
+        print(json.dumps(report, indent=2, ensure_ascii=False), flush=True)
+        return report
     run_id = args.run_id or f"seed{args.seed}"
     points = select_points(exp.point_ids, args.points)
     if args.experiment_dir is not None:

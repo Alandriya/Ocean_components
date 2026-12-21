@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,8 @@ from .experiment import select_points
 from .feature_experiment import (FEATURE_SETS, MODEL_NAMES, TARGET_MODES,
                                   FeatureExperiment, PointTransform, base_folder,
                                   experiment_variant, prepare_experiment_bundle,
-                                  CALENDAR_FEATURE_NAMES, save_json, torch_device)
+                                  CALENDAR_FEATURE_NAMES, save_json, torch_device,
+                                  add_window_arguments, resolve_window_lengths)
 from .metrics import score_predictions
 from Forecast_1d.models.baselines import fit_seasonal, forecast_seasonal
 
@@ -26,7 +28,7 @@ def build_parser():
     """Construct the command-line argument parser."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", choices=MODEL_NAMES, default="gru")
-    p.add_argument("--split", choices=("val", "test"), default="val")
+    p.add_argument("--split", choices=("val", "test", "both"), default="val")
     p.add_argument("--points", nargs="+", default=None)
     p.add_argument("--feature-set", choices=FEATURE_SETS, default="all")
     p.add_argument("--target-mode", choices=TARGET_MODES, default="anomaly")
@@ -39,8 +41,7 @@ def build_parser():
     p.add_argument("--period", default="1979-2026")
     p.add_argument("--train-stride", type=int, default=1)
     p.add_argument("--eval-stride", type=int, default=1)
-    p.add_argument("--in-len", type=int, default=60, help="History length in observations")
-    p.add_argument("--out-len", type=int, default=14)
+    add_window_arguments(p)
     p.add_argument("--val-days", type=int, default=730)
     p.add_argument("--test-days", type=int, default=365)
     p.add_argument("--climatology-radius", type=int, default=15)
@@ -99,6 +100,8 @@ def _load_forecast(exp, args, point_id, origins, model_folder, device):
     for key, value in expected.items():
         if meta.get(key) != value:
             raise ValueError(f"Checkpoint mismatch {folder}: {key}={meta.get(key)!r}, expected {value!r}")
+    if meta.get("optimizer", {}).get("seed", args.seed + point_idx) != args.seed + point_idx:
+        raise ValueError(f"Checkpoint seed differs in {folder}")
     tr.validate_metadata(meta["transform"])
     model = build_model(
         args.model, args.in_len, args.out_len, meta["model_config"],
@@ -109,6 +112,8 @@ def _load_forecast(exp, args, point_id, origins, model_folder, device):
         checkpoint = torch.load(path, map_location=device, weights_only=True)
     except TypeError:
         checkpoint = torch.load(path, map_location=device)
+    if "best_epoch" in meta and checkpoint.get("epoch") != meta["best_epoch"]:
+        raise ValueError(f"Checkpoint epoch differs from training metadata: {folder}")
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
     pieces = []
@@ -123,6 +128,8 @@ def _load_forecast(exp, args, point_id, origins, model_folder, device):
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
                                 enabled=args.amp and device.type == "cuda"):
                 y = (model(batch, calendar_batch) if calendar_batch is not None else model(batch))
+            if y.shape != (len(batch_origins), args.out_len, 2):
+                raise ValueError(f"Incorrect forecast shape {y.shape}")
             pieces.append(y.float().cpu().numpy())
     predicted = tr.unscale(np.concatenate(pieces, axis=0), origins)
     return predicted.transpose(0, 2, 1)  # [origins, 2, horizon]
@@ -141,16 +148,16 @@ def _aggregate_rmses(pred, target, persistence, sar, climatology):
             ("sar", sar), ("climatology", climatology),
         )
     }
-    if any(mse[name] <= 0 for name in ("persistence", "sar", "climatology")):
-        raise ValueError("Zero MSE baseline prevents skill calculation")
+    def skill(name):
+        return 1.0 - mse["model"] / mse[name] if mse[name] > 0 else None
     return {
         "rmse_model": float(np.sqrt(mse["model"])),
         "rmse_persistence": float(np.sqrt(mse["persistence"])),
         "rmse_sar": float(np.sqrt(mse["sar"])),
         "rmse_seasonal_climatology": float(np.sqrt(mse["climatology"])),
-        "mse_skill_vs_persistence": 1.0 - mse["model"]/mse["persistence"],
-        "mse_skill_vs_seasonal_ar1": 1.0 - mse["model"]/mse["sar"],
-        "mse_skill_vs_seasonal_climatology": 1.0 - mse["model"]/mse["climatology"],
+        "mse_skill_vs_persistence": skill("persistence"),
+        "mse_skill_vs_seasonal_ar1": skill("sar"),
+        "mse_skill_vs_seasonal_climatology": skill("climatology"),
     }
 
 
@@ -179,7 +186,10 @@ def summarize_experiment_bundle(directory):
         raise FileNotFoundError(f"No metrics.json files found under {evaluations}")
     rows = []
     runs = []
+    detail_rows = []
     for path in files:
+        if not (path.parent / "predictions.npz").is_file():
+            raise FileNotFoundError(f"Incomplete evaluation: {path.parent}")
         result = json.loads(path.read_text(encoding="utf-8"))
         relative = path.relative_to(evaluations)
         parts = relative.parts
@@ -211,6 +221,16 @@ def summarize_experiment_bundle(directory):
                 "skill_vs_sar": score.get("mse_skill_vs_seasonal_ar1"),
                 "skill_vs_climatology": score.get("mse_skill_vs_seasonal_climatology"),
             })
+        for channel, sections in result.get("by_channel_day", {}).items():
+            for day, score in sections.items():
+                detail_rows.append({
+                    **common, "channel": channel, "day": day,
+                    **{k: score.get(k) for k in ("rmse_model", "rmse_persistence",
+                                                 "rmse_sar", "rmse_seasonal_climatology")},
+                    "skill_vs_persistence": score.get("mse_skill_vs_persistence"),
+                    "skill_vs_sar": score.get("mse_skill_vs_seasonal_ar1"),
+                    "skill_vs_climatology": score.get("mse_skill_vs_seasonal_climatology"),
+                })
         runs.append({
             "metrics_file": str(path.relative_to(root)),
             "variant": variant, "model": model_name, "split": split_name,
@@ -227,6 +247,10 @@ def summarize_experiment_bundle(directory):
         writer = csv.DictWriter(fh, fieldnames=columns)
         writer.writeheader()
         writer.writerows(rows)
+    with (root / "summary_by_channel_day.csv").open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=columns[:5] + ("channel", "day") + columns[6:])
+        writer.writeheader()
+        writer.writerows(detail_rows)
     save_json(root / "summary.json", {"n_evaluations": len(runs), "runs": runs})
     print(f"[summary] {len(runs)} evaluation(s) -> {root / 'summary.csv'}", flush=True)
     return {"n_evaluations": len(runs), "summary_csv": str(root / "summary.csv"),
@@ -239,6 +263,16 @@ def run(args):
         if args.experiment_dir is None:
             raise ValueError("--summarize requires --experiment-dir")
         return summarize_experiment_bundle(args.experiment_dir)
+    args.in_len, args.out_len = resolve_window_lengths(args.samples_per_day, args.in_len, args.out_len)
+    if args.split == "both":
+        # One Slurm evaluation job, two separate persisted sets of forecasts.
+        from copy import copy
+        results = {}
+        for split in ("val", "test"):
+            selected = copy(args)
+            selected.split = split
+            results[split] = run(selected)
+        return results
     if args.batch_size < 1:
         raise ValueError("batch_size must be >=1")
     exp = FeatureExperiment(features_directory=args.features_dir,
@@ -329,6 +363,17 @@ def run(args):
         )
         for h in range(args.out_len)
     }
+    # RMSE of hourly errors within days, not RMSE of daily averaged fluxes.
+    from .data import CHANNELS
+    by_channel_day = {}
+    for name, channel in [("joint", slice(None))] + [(n, slice(i, i+1)) for i, n in enumerate(CHANNELS)]:
+        arrays = [a[:, :, channel, :] for a in (model, target, persistence, sar, climatology)]
+        sections = {"all": _aggregate_rmses(*arrays)}
+        for start in range(0, args.out_len, exp.samples_per_day):
+            day = start // exp.samples_per_day + 1
+            end = min(start + exp.samples_per_day, args.out_len)
+            sections[str(day)] = _aggregate_rmses(*(a[..., start:end] for a in arrays))
+        by_channel_day[name] = sections
     detailed = score_predictions(model, target, baseline=persistence, point_ids=ids)
     detailed_sar = _rename_sar_skill(
         score_predictions(model, target, baseline=sar, point_ids=ids)
@@ -356,7 +401,8 @@ def run(args):
         "last_forecast_date": str(exp.features.dates[origins[-1]+args.out_len]),
         "feature_dataset_fingerprint": exp.hash,
         "train_last_date": str(exp.features.dates[exp.split.train_end-1]),
-        "summary": scores, "per_lead": per_lead,
+        "summary": scores, "per_lead": per_lead, "by_channel_day": by_channel_day,
+        "seasonal_ar1_phi": phi[point_indices].tolist(),
         "by_point_channel_horizon_vs_persistence": detailed,
         "by_point_channel_horizon_vs_seasonal_ar1": detailed_sar,
         "by_point_channel_horizon_vs_seasonal_climatology": detailed_climatology,
@@ -364,18 +410,26 @@ def run(args):
         "comparison_support": "Identical target dates/origins for model, persistence, seasonal climatology and seasonal AR(1); full horizons only",
     }
     dest.mkdir(parents=True, exist_ok=True)
-    save_json(dest / "metrics.json", result)
+    # Publish metrics only after predictions are complete.
+    (dest / "metrics.json").unlink(missing_ok=True)
+    temp = dest / f"predictions.{os.getpid()}.tmp.npz"
     np.savez_compressed(
-        dest / "predictions.npz",
+        temp,
         prediction=model.astype(np.float32), target=target.astype(np.float32),
         persistence=persistence.astype(np.float32), seasonal_ar1=sar.astype(np.float32),
         seasonal_climatology=climatology.astype(np.float32), origins=origins,
         dates=exp.features.dates[origins+1],
+        origin_dates=exp.features.dates[origins],
+        target_dates=exp.features.dates[origins[:, None] + np.arange(1, args.out_len+1)],
     )
+    temp.replace(dest / "predictions.npz")
+    save_json(dest / "metrics.json", result)
+    sar_skill = scores["mse_skill_vs_seasonal_ar1"]
+    skill_text = f"{sar_skill:+.3%}" if sar_skill is not None else "undefined"
     print(f"[result] RMSE model={scores['rmse_model']:.4f}, "
           f"SAR={scores['rmse_sar']:.4f}, climatology={scores['rmse_seasonal_climatology']:.4f}, "
           f"persistence={scores['rmse_persistence']:.4f}, "
-          f"skill_vs_SAR={scores['mse_skill_vs_seasonal_ar1']:+.3%}", flush=True)
+          f"skill_vs_SAR={skill_text}", flush=True)
     print(f"[saved] {dest / 'metrics.json'}", flush=True)
     return result
 

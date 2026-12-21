@@ -39,6 +39,9 @@ def input_mean(values: np.ndarray, origins: np.ndarray, horizon: int,
 
 def calendar_index(dates):
     """Map month/day onto leap-year 2000 (March 1 never shifts between years)."""
+    dates = np.asarray(dates)
+    if dates.ndim != 1 or dates.dtype not in (np.dtype("datetime64[D]"), np.dtype("datetime64[h]")) or np.isnat(dates).any():
+        raise ValueError("Expected daily or hourly datetime64 dates")
     y = dates.astype('datetime64[Y]')
     m = dates.astype('datetime64[M]')
     month = (m - y.astype('datetime64[M]')).astype(int)
@@ -55,6 +58,12 @@ def fit_seasonal(values, dates, train_end, radius=15):
     """Pool observed training values in a circular +/- radius calendar window."""
     if not 0 <= radius < 183:
         raise ValueError('Invalid climatology radius')
+    if len(values) != len(dates) or not 3 <= train_end <= len(dates):
+        raise ValueError('Invalid seasonal training interval')
+    calendar_index(dates[:1])  # Validate resolution before selecting timedelta units.
+    unit = 'h' if dates.dtype == np.dtype('datetime64[h]') else 'D'
+    if not np.all(np.diff(dates[:train_end]) == np.timedelta64(1, unit)):
+        raise ValueError('Seasonal AR(1) needs consecutive training timestamps')
     x = np.asarray(values[:train_end], dtype=np.float64)
     day = calendar_index(dates[:train_end])
     slots = 24 if dates.dtype == np.dtype("datetime64[h]") else 1
@@ -84,6 +93,10 @@ def fit_seasonal(values, dates, train_end, radius=15):
 
 def forecast_seasonal(values, dates, origins, horizon, climatology, phi=None):
     """Use the known future calendar, never future observations."""
+    origins = np.asarray(origins, dtype=np.int64)
+    if (horizon < 1 or not origins.size or origins.min() < 0 or
+            origins.max() + horizon >= len(dates) or len(values) != len(dates)):
+        raise ValueError("Invalid seasonal forecast origins/horizon")
     day = calendar_index(dates)
     prediction = np.stack([climatology[day[origins+h]] for h in range(1,horizon+1)],axis=-1)
     if phi is not None:

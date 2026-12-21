@@ -10,6 +10,19 @@ from pathlib import Path
 
 import numpy as np
 
+from .experiment import DEFAULT_HORIZON
+
+
+def resolve_window_lengths(samples_per_day, in_len=None, out_len=None):
+    """Observation counts, not civil days; preserve daily legacy defaults."""
+    if samples_per_day not in (1, 24):
+        raise ValueError("samples_per_day must be 1 or 24")
+    in_len = (14 * 24 if samples_per_day == 24 else 60) if in_len is None else in_len
+    out_len = (5 * 24 if samples_per_day == 24 else DEFAULT_HORIZON) if out_len is None else out_len
+    if min(in_len, out_len) < 1:
+        raise ValueError("History and horizon must be positive observation counts")
+    return in_len, out_len
+
 
 class PointHistoryFeatures:
     """Container for point history features state and associated operations."""
@@ -20,16 +33,23 @@ class PointHistoryFeatures:
         self.targets = np.load(self.path / "targets.npy", mmap_mode="r", allow_pickle=False)
         if samples_per_day not in (1, 24):
             raise ValueError("samples_per_day must be 1 or 24")
+        self.samples_per_day = samples_per_day
         unit = "h" if samples_per_day == 24 else "D"
         raw_dates = np.load(self.path / "dates.npy", allow_pickle=False)
         if samples_per_day == 24 and raw_dates.dtype != np.dtype("datetime64[h]"):
             raise ValueError("Expected hourly timestamps")
+        if raw_dates.dtype.kind != "M" or raw_dates.ndim != 1:
+            raise ValueError("Expected one-dimensional datetime64 timestamps")
         self.dates = raw_dates.astype(f"datetime64[{unit}]")
         manifest = json.loads((self.path / "manifest.json").read_text(encoding="utf-8"))
         if manifest.get("samples_per_day", 1) != samples_per_day:
             raise ValueError("Feature manifest resolution mismatch")
         self.feature_names = tuple(manifest["feature_names"])
         self.target_names = tuple(manifest["target_names"])
+        if self.target_names != ("sensible", "latent"):
+            raise ValueError("Expected targets in sensible, latent order")
+        if any(a.dtype.kind not in "fi" for a in (self.features, self.targets)):
+            raise TypeError("Features and targets must contain numeric values")
         points = json.loads((self.path / "points.json").read_text(encoding="utf-8"))["points"]
         self.point_ids = tuple(p["id"] for p in points)
         if self.features.ndim != 3:
@@ -54,13 +74,14 @@ class PointHistoryFeatures:
             raise IndexError(f"Point index out of range: {point}")
         return int(point)
 
-    def window(self, point: int | str, origin: int, in_len: int = 60, out_len: int = 14):
+    def window(self, point: int | str, origin: int, in_len: int | None = None, out_len: int | None = None):
         """Input dates <= origin; output targets from origin+1 through origin+H.
 
         A returned input array has shape [in_len, 20], a target [out_len, 2].
         No future ERA5 feature values are ever returned by this method.
         """
-        if min(in_len, out_len) < 1 or origin + out_len >= self.n_dates or origin - in_len + 1 < 0:
+        in_len, out_len = resolve_window_lengths(self.samples_per_day, in_len, out_len)
+        if origin + out_len >= self.n_dates or origin - in_len + 1 < 0:
             raise ValueError("Invalid origin/history/horizon for available dates")
         p = self.point_index(point)
         x = np.asarray(self.features[origin-in_len+1:origin+1, p], dtype=np.float32)

@@ -151,6 +151,8 @@ class PatchTSTForecaster(nn.Module):
         layer=nn.TransformerEncoderLayer(dim,config['heads'],dim*2,config['dropout'],activation='gelu',batch_first=True,norm_first=True)
         self.encoder=nn.TransformerEncoder(layer,config['layers'],enable_nested_tensor=False)
         self.legacy_two_channel = channels == 2 and calendar_channels == 0
+        self.preserve_calendar_scale = bool(config.get('preserve_calendar_scale', False))
+        self.calendar_channels = int(calendar_channels)
         if self.legacy_two_channel:
             # Preserve the original two-channel checkpoint layout.
             self.head=nn.Sequential(nn.Flatten(1),nn.Dropout(config['dropout']),nn.Linear(self.n_patches*dim,horizon))
@@ -169,7 +171,13 @@ class PatchTSTForecaster(nn.Module):
         b,t,c=x.shape
         mean=x.mean(dim=1,keepdim=True).detach()
         std=(x.var(dim=1,unbiased=False,keepdim=True)+1e-5).sqrt().detach()
-        z=((x-mean)/std).transpose(1,2).reshape(b*c,1,t)
+        normalized=(x-mean)/std
+        if self.preserve_calendar_scale and self.calendar_channels:
+            # Calendar phases already lie in [-1,1]. Window centering would
+            # erase much of their absolute seasonal position. They are appended last.
+            n_physical=c-self.calendar_channels
+            normalized=torch.cat((normalized[:,:,:n_physical], x[:,:,n_physical:]),dim=-1)
+        z=normalized.transpose(1,2).reshape(b*c,1,t)
         z=F.pad(z,(0,self.pad),mode='replicate').squeeze(1).unfold(-1,self.patch,self.stride)
         z=self.projection(z)+self.position
         if self.legacy_two_channel:

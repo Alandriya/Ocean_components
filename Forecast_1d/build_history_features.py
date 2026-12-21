@@ -328,7 +328,7 @@ def build(data_root: Path, dataset: Path | None = None, output: Path | None = No
     stats = _stats(ds, n, p) if feature_set == "all" else []
     exog_names = EXOG_NAMES if feature_set != "flux" else ()
     feature_names = FEATURE_NAMES[:{"flux": 2, "era5": 8, "all": 20}[feature_set]]
-    print(f"[flux] {ds}: {n} days, {p} points, {dates[0]}..{dates[-1]}", flush=True)
+    print(f"[flux] {ds}: {n} observations, {p} points, {dates[0]}..{dates[-1]}", flush=True)
     all_aux = []
     all_coverage = []
     provenance = {}
@@ -341,7 +341,7 @@ def build(data_root: Path, dataset: Path | None = None, output: Path | None = No
         last = int(np.flatnonzero(coverage)[-1])
         first_gap = np.flatnonzero(~coverage[:last+1])
         if len(first_gap):
-            raise ValueError(f"{variable}: missing internal day {dates[first_gap[0]]}; check period files/metadata")
+            raise ValueError(f"{variable}: missing internal timestamp {dates[first_gap[0]]}; check period files/metadata")
         all_aux.append(values)
         all_coverage.append(coverage)
         provenance[variable] = files
@@ -350,10 +350,13 @@ def build(data_root: Path, dataset: Path | None = None, output: Path | None = No
         missing = {name: str(dates[int(np.flatnonzero(cov)[-1])+1])
                    for name, cov in zip(exog_names, all_coverage) if not np.all(cov)}
         if not allow_trim:
-            raise ValueError(f"Not all variables reach {dates[-1]}; first missing days: {missing}")
-        print(f"[trim] From {n} to {kept} days ending {dates[kept-1]}; truncated tails: {missing}", flush=True)
-    if kept < 90:
-        raise ValueError(f"Only {kept} common days; insufficient for a 60->14 experiment")
+            raise ValueError(f"Not all variables reach {dates[-1]}; first missing timestamps: {missing}")
+        print(f"[trim] From {n} to {kept} observations ending {dates[kept-1]}; truncated tails: {missing}", flush=True)
+    from .feature_data import resolve_window_lengths
+    history, horizon = resolve_window_lengths(samples_per_day)
+    minimum = history + horizon if samples_per_day == 24 else 90
+    if kept < minimum:
+        raise ValueError(f"Only {kept} aligned observations; need at least {minimum}")
     report = {
         "description": "Causally slice this dated matrix; features are not future forecasts",
         "shape": [kept, p, len(feature_names)],
@@ -364,8 +367,10 @@ def build(data_root: Path, dataset: Path | None = None, output: Path | None = No
         "full_flux_days": n, "aligned_days": kept, "n_points": p,
         "feature_names": list(feature_names), "exogenous_names": list(exog_names),
         "target_names": list(FLUX_NAMES),
-        "features_layout": "[day, point, channel]",
-        "targets_layout": "[day, point, sensible/latent]",
+        "time_unit": "hour" if samples_per_day == 24 else "day",
+        "full_flux_samples": n, "aligned_samples": kept,
+        "features_layout": "[time, point, channel]",
+        "targets_layout": "[time, point, sensible/latent]",
         "value_units": {"sensible": "same as original centers.npy", "latent": "same as original centers.npy",
                         "sst": "K", "sp": "Pa", "u10": "m/s", "v10": "m/s", "t2m": "K", "d2m": "K"},
         "source_metadata": provenance,
