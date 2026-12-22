@@ -165,7 +165,7 @@ class GRUForecaster(nn.Module):
         return self.calendar_projection(forecast, future_calendar)
 
 
-def build_model(name: str, input_length: int, horizon: int,
+def _build_backbone(name: str, input_length: int, horizon: int,
                 config: dict | None = None, input_channels: int = 2,
                 calendar_channels: int = 0) -> nn.Module:
     """Instantiate the model selected by its registered identifier and configuration."""
@@ -192,3 +192,50 @@ def build_model(name: str, input_length: int, horizon: int,
             calendar_channels=calendar_channels
         )
     raise ValueError(f"Unknown neural model: {name}")
+
+
+class JointFutureProjection(nn.Module):
+    """Learn a direct prediction from history representation and known future inputs.
+
+    Unlike a fixed SAR+residual model, SAR/climate is merely an input channel.
+    A trainable linear path and nonlinear head mix both inputs; the full future
+    sequence provides a compact context to every lead.
+    """
+    def __init__(self, horizon, channels, context_size=16, width=32):
+        super().__init__()
+        self.horizon, self.channels = horizon, channels
+        self.context = nn.Sequential(nn.Linear(horizon*channels, context_size), nn.GELU())
+        self.linear = nn.Linear(2+channels, 2)
+        self.interaction = nn.Sequential(nn.Linear(2+channels+context_size, width),
+                                         nn.GELU(), nn.Linear(width, 2))
+        # Start with history-only forecast, but both paths are trainable.
+        with torch.no_grad():
+            self.linear.weight.zero_()
+            self.linear.weight[:, :2].copy_(torch.eye(2))
+            self.linear.bias.zero_()
+            # Small nonzero weights let future context get gradients immediately.
+            nn.init.normal_(self.interaction[-1].weight, std=0.01)
+            self.interaction[-1].bias.zero_()
+
+    def forward(self, forecast, future_calendar=None):
+        if (future_calendar is None or future_calendar.ndim != 3 or
+                future_calendar.shape != (forecast.shape[0], self.horizon, self.channels)):
+            raise ValueError("Joint decoder requires [batch, horizon, future_channels]")
+        joined = torch.cat((forecast, future_calendar), dim=-1)
+        context = self.context(future_calendar.flatten(1)).unsqueeze(1).expand(-1, self.horizon, -1)
+        return self.linear(joined) + self.interaction(torch.cat((joined, context), dim=-1))
+
+
+def build_model(name: str, input_length: int, horizon: int,
+                config: dict | None = None, input_channels: int = 2,
+                calendar_channels: int = 0) -> nn.Module:
+    """Build original or joint-future architecture, according to saved config."""
+    config = config or default_config(name)
+    model = _build_backbone(name, input_length, horizon, config, input_channels, calendar_channels)
+    if "future_fusion" in config:
+        if config["future_fusion"] != "joint_future_v1" or config.get("future_channels") != 8 or calendar_channels != 6:
+            raise ValueError("Invalid joint future model configuration")
+        # Keep six calendar HISTORY channels, including PatchTST's handling.
+        # Only the output decoder receives the eight FUTURE channels.
+        model.calendar_projection = JointFutureProjection(horizon, config["future_channels"])
+    return model

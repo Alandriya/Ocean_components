@@ -221,6 +221,138 @@ class TestHourlyForecast(unittest.TestCase):
             rows = list(csv.DictReader(fh))
         self.assertEqual(len(rows),2*3*6)
 
+    def test_causal_future_seasonal_features(self):
+        from Forecast_1d.feature_experiment import (SeasonalFutureInputs, seasonal_training_origins,
+                                                     seasonal_warmup_end)
+        from Forecast_1d.models.baselines import fit_seasonal, forecast_seasonal
+        exp = self.experiment()
+        tr = PointTransform(exp, 0, "flux", "raw", 15, True)
+        origins = seasonal_training_origins(exp, "sar", 1)
+        self.assertEqual(self.dates[origins[0]+1], np.datetime64("2020-01-01T00", "h"))
+        self.assertEqual(seasonal_warmup_end(exp, 1), 365*24)
+        subset = origins[[0, 5, -1]]
+        train_ends = []
+        for mode in ("climatology", "sar", "control"):
+            provider = SeasonalFutureInputs(tr, mode, 1)
+            ends = provider.fit_ends(subset, 120)
+            train_ends.append(ends)
+            self.assertTrue(np.all(ends <= subset+1))
+            self.assertNotEqual(ends[0], exp.split.train_end)
+            for o, end in zip(subset, ends):
+                raw = provider.physical(np.array([o]), 120)
+                if mode == "control":
+                    np.testing.assert_array_equal(raw, np.broadcast_to(tr.y_mean, raw.shape))
+                else:
+                    climate, phi = fit_seasonal(tr.y_raw, self.dates, int(end), 15)
+                    expected = forecast_seasonal(tr.y_raw, self.dates, [o], 120,
+                                                 climate, phi if mode == "sar" else None).transpose(0,2,1)
+                    np.testing.assert_allclose(raw, expected, rtol=1e-10, atol=1e-10)
+            inputs = provider.inputs(subset, 120, chunk=2)
+            self.assertEqual(inputs.shape, (3,120,8))
+            np.testing.assert_array_equal(inputs[:,:,:6], tr.future_calendar(subset,120))
+            np.testing.assert_allclose(inputs[:,:,6:]*tr.y_scale+tr.y_mean,
+                                       provider.physical(subset,120), atol=1e-5, rtol=1e-5)
+            if mode == "control":
+                np.testing.assert_array_equal(inputs[:,:,6:], np.zeros((3,120,2)))
+            for split in ("val","test"):
+                ev = exp.split.origins(split)
+                self.assertTrue(np.all(provider.fit_ends(ev,120) == exp.split.train_end))
+            with self.assertRaises(ValueError):
+                provider.physical(exp.split.origins("train")[:1],120)
+        np.testing.assert_array_equal(train_ends[0], train_ends[1])
+
+    def test_seasonal_feature_never_reads_future_observations(self):
+        from Forecast_1d.feature_experiment import SeasonalFutureInputs, seasonal_training_origins
+        exp = self.experiment()
+        tr = PointTransform(exp, 0, "flux", "raw", 15, True)
+        origins = seasonal_training_origins(exp, "sar", 1)
+        train_origin = origins[20:21]
+        val_origin = exp.split.origins("val")[:1]
+        for origin in (train_origin, val_origin):
+            for mode in ("climatology", "sar"):
+                a = SeasonalFutureInputs(tr, mode, 1).physical(origin,120)
+                # Change targets after origin; rebuild fit cache and compare raw features.
+                # A train-global scaler itself is intentionally fit on the training split.
+                from copy import copy
+                altered = copy(tr)
+                altered.y_raw = tr.y_raw.copy()
+                altered.y_raw[origin[0]+1:] += 1e5
+                b = SeasonalFutureInputs(altered, mode, 1).physical(origin,120)
+                np.testing.assert_array_equal(a,b)
+        # Now change the observation exactly at origin: only SAR should respond,
+        # since the seasonal calibration for this training origin precedes it.
+        from copy import copy
+        changed = copy(tr)
+        changed.y_raw = tr.y_raw.copy()
+        changed.y_raw[train_origin[0]] += 100
+        for mode in ("climatology", "sar"):
+            a = SeasonalFutureInputs(tr,mode,1).physical(train_origin,120)
+            b = SeasonalFutureInputs(changed,mode,1).physical(train_origin,120)
+            self.assertEqual(np.array_equal(a,b), mode == "climatology")
+
+    def test_seasonal_preflight_and_bundle_variants(self):
+        import contextlib, io
+        from unittest.mock import patch
+        from Forecast_1d import train_features as trainer, test_features as evaluator
+        output = self.flux.parent / "seasonal_bundle"
+        common = ["--samples-per-day","24","--feature-set","flux","--target-mode","raw",
+                  "--calendar-features","--dataset-dir",str(self.flux),"--val-days","20",
+                  "--test-days","10","--train-stride","6","--eval-stride","24","--model","tcn",
+                  "--experiment-dir",str(output),"--seasonal-warmup-years","1"]
+        def fake_predict(exp, args, point_id, origins, model_folder, device):
+            ix = origins[:, None] + np.arange(1,args.out_len+1)
+            return (exp.features.targets[ix,0,:].astype(float) + 1).transpose(0,2,1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            for mode in ("climatology","sar"):
+                args = trainer.build_parser().parse_args(common + ["--future-seasonal",mode,"--preflight"])
+                report = trainer.run(args)
+                self.assertEqual(report["future_seasonal"],mode)
+                self.assertTrue(report["seasonal_feature_audit"]["train"]["all_fit_ends_at_or_before_origin"])
+                self.assertEqual(len(report["future_feature_names"]),8)
+                self.assertTrue((output/f"data_audit_{mode}.json").exists())
+                args = evaluator.build_parser().parse_args(common + ["--future-seasonal",mode,"--split","both"])
+                with patch.object(evaluator,"_load_forecast",side_effect=fake_predict), \
+                     patch.object(evaluator,"torch_device",return_value=None):
+                    results = evaluator.run(args)
+                self.assertEqual(results["test"]["future_seasonal"],mode)
+                self.assertTrue((output/"evaluations"/f"raw_calendar_{mode}"/"tcn"/"test"/"P1"/"predictions.npz").exists())
+            summary = evaluator.summarize_experiment_bundle(output)
+        self.assertEqual(summary["n_evaluations"],4)
+        self.assertEqual(json.loads((output/"experiment_config.json").read_text())["seasonal_fit_policy"], "expanding_year_start_train_frozen_eval_v1")
+
+    def test_joint_decoder_all_architectures(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch unavailable")
+        from Forecast_1d.models.neural import build_model, default_config
+        from Forecast_1d.feature_experiment import SeasonalFutureInputs, seasonal_training_origins
+        torch.set_num_threads(1)
+        exp = self.experiment()
+        tr = PointTransform(exp,0,"flux","raw",15,True)
+        origins = seasonal_training_origins(exp,"sar",1)[:2]
+        x,y = tr.windows(origins,336,120)
+        future = SeasonalFutureInputs(tr,"sar",1).inputs(origins,120)
+        xb,yb,cb = map(torch.from_numpy,(x,y,future))
+        for name in ("mlp","tcn","nbeats","nhits","patchtst","dlinear","tide"):
+            cfg = default_config(name,input_length=336,hidden_size=8)
+            cfg.update(future_fusion="joint_future_v1",future_channels=8)
+            model = build_model(name,336,120,cfg,input_channels=8,calendar_channels=6)
+            model.eval()
+            pred = model(xb,cb)
+            modified = cb.clone()
+            modified[:,:,6:] += 2
+            changed = model(xb,modified)
+            self.assertEqual(tuple(pred.shape),(2,120,2),name)
+            self.assertTrue(torch.isfinite(pred).all(),name)
+            self.assertFalse(torch.allclose(pred,changed),name)
+            (pred-yb).square().mean().backward()
+            self.assertTrue(all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None),name)
+            restored = build_model(name,336,120,cfg,input_channels=8,calendar_channels=6)
+            restored.load_state_dict(model.state_dict())
+            restored.eval()
+            torch.testing.assert_close(restored(xb,cb),pred)
+
     def test_wrong_target_order(self):
         self.meta["target_names"] = ["latent", "sensible"]
         (self.features/"manifest.json").write_text(json.dumps(self.meta))

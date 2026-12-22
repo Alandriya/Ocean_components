@@ -19,7 +19,9 @@ from .feature_experiment import (FEATURE_SETS, MODEL_NAMES, TARGET_MODES,
                                   FeatureExperiment, PointTransform, base_folder,
                                   experiment_variant, prepare_experiment_bundle,
                                   CALENDAR_FEATURE_NAMES, save_json, torch_device,
-                                  add_window_arguments, resolve_window_lengths)
+                                  add_window_arguments, resolve_window_lengths,
+                                  add_seasonal_feature_arguments, validate_seasonal_args,
+                                  seasonal_metadata, seasonal_bundle_config, future_input_provider)
 from .metrics import score_predictions
 from Forecast_1d.models.baselines import fit_seasonal, forecast_seasonal
 
@@ -42,6 +44,7 @@ def build_parser():
     p.add_argument("--train-stride", type=int, default=1)
     p.add_argument("--eval-stride", type=int, default=1)
     add_window_arguments(p)
+    add_seasonal_feature_arguments(p)
     p.add_argument("--val-days", type=int, default=730)
     p.add_argument("--test-days", type=int, default=365)
     p.add_argument("--climatology-radius", type=int, default=15)
@@ -102,7 +105,19 @@ def _load_forecast(exp, args, point_id, origins, model_folder, device):
             raise ValueError(f"Checkpoint mismatch {folder}: {key}={meta.get(key)!r}, expected {value!r}")
     if meta.get("optimizer", {}).get("seed", args.seed + point_idx) != args.seed + point_idx:
         raise ValueError(f"Checkpoint seed differs in {folder}")
+    requested = seasonal_metadata(exp, args.future_seasonal, args.seasonal_warmup_years,
+                                  args.calendar_features, args.climatology_radius)
+    if meta.get("future_seasonal", "none") != args.future_seasonal:
+        raise ValueError("Checkpoint future seasonal mode differs from evaluation")
+    if args.future_seasonal != "none":
+        for key, value in requested.items():
+            if meta.get(key) != value:
+                raise ValueError(f"Checkpoint future feature mismatch: {key}")
+        if (meta["model_config"].get("future_fusion") != "joint_future_v1"
+                or meta["model_config"].get("future_channels") != 8):
+            raise ValueError("Checkpoint is missing joint future decoder config")
     tr.validate_metadata(meta["transform"])
+    provider = future_input_provider(tr, args)
     model = build_model(
         args.model, args.in_len, args.out_len, meta["model_config"],
         input_channels=len(tr.input_feature_names),
@@ -122,7 +137,8 @@ def _load_forecast(exp, args, point_id, origins, model_folder, device):
             batch_origins = origins[begin:begin+args.batch_size]
             x, _ = tr.windows(batch_origins, args.in_len, args.out_len)
             batch = torch.from_numpy(x).to(device)
-            calendar = tr.future_calendar(batch_origins, args.out_len)
+            calendar = (provider.inputs(batch_origins, args.out_len) if provider is not None
+                        else tr.future_calendar(batch_origins, args.out_len))
             calendar_batch = (torch.from_numpy(calendar).to(device)
                               if calendar is not None else None)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
@@ -263,6 +279,7 @@ def run(args):
         if args.experiment_dir is None:
             raise ValueError("--summarize requires --experiment-dir")
         return summarize_experiment_bundle(args.experiment_dir)
+    validate_seasonal_args(args)
     args.in_len, args.out_len = resolve_window_lengths(args.samples_per_day, args.in_len, args.out_len)
     if args.split == "both":
         # One Slurm evaluation job, two separate persisted sets of forecasts.
@@ -317,8 +334,9 @@ def run(args):
                 "test_end": exp.split.test_end,
             },
         }
+        bundle_config.update(seasonal_bundle_config(exp, args))
         bundle = prepare_experiment_bundle(args.experiment_dir, bundle_config)
-        variant = experiment_variant(args.target_mode, args.calendar_features)
+        variant = experiment_variant(args.target_mode, args.calendar_features, args.future_seasonal)
         model_folder = bundle / "models" / variant / args.model
         dest = bundle / "evaluations" / variant / args.model / args.split / "_".join(ids)
     else:
@@ -409,6 +427,8 @@ def run(args):
         "seasonal_ar1_climatology_radius": args.climatology_radius,
         "comparison_support": "Identical target dates/origins for model, persistence, seasonal climatology and seasonal AR(1); full horizons only",
     }
+    result.update(seasonal_metadata(exp, args.future_seasonal, args.seasonal_warmup_years,
+                                    args.calendar_features, args.climatology_radius))
     dest.mkdir(parents=True, exist_ok=True)
     # Publish metrics only after predictions are complete.
     (dest / "metrics.json").unlink(missing_ok=True)

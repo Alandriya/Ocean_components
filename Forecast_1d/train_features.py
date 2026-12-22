@@ -20,7 +20,10 @@ from .feature_experiment import (FEATURE_SETS, MODEL_NAMES, TARGET_MODES,
                                   experiment_variant, prepare_experiment_bundle,
                                   CALENDAR_FEATURE_NAMES, save_json, set_seed, torch_device,
                                   add_window_arguments, resolve_window_lengths, audit_windows,
-                                  contiguous_window_views)
+                                  contiguous_window_views, add_seasonal_feature_arguments,
+                                  validate_seasonal_args, seasonal_training_origins,
+                                  seasonal_metadata, seasonal_bundle_config,
+                                  future_input_provider, model_future_config)
 from .experiment import select_points
 
 
@@ -42,6 +45,7 @@ def build_parser():
     p.add_argument("--train-stride", type=int, default=1)
     p.add_argument("--eval-stride", type=int, default=1)
     add_window_arguments(p)
+    add_seasonal_feature_arguments(p)
     p.add_argument("--preflight", action="store_true", help="Audit prepared data, windows and SAR; no training")
     p.add_argument("--loss-weighting", choices=("normalized", "physical"), default="normalized",
                    help="Normalized MSE (legacy) or proportional to pooled physical MSE")
@@ -111,7 +115,8 @@ def train_one(exp, args, point_id, root):
                         args.climatology_radius,
                         use_calendar_features=args.calendar_features)
     split = exp.split
-    train_origins, val_origins = split.origins("train"), split.origins("val")
+    train_origins = seasonal_training_origins(exp, args.future_seasonal, args.seasonal_warmup_years)
+    val_origins = split.origins("val")
     calendar_train = calendar_val = None
     if exp.samples_per_day == 24:
         x_train, y_train, calendar_train = contiguous_window_views(
@@ -127,10 +132,19 @@ def train_one(exp, args, point_id, root):
         if (not np.isfinite(x_train).all() or not np.isfinite(y_train).all() or
                 not np.isfinite(x_val).all() or not np.isfinite(y_val).all()):
             raise ValueError(f"Nonfinite train/validation windows in {point_id}")
+    future_provider = future_input_provider(tr, args)
+    if future_provider is not None:
+        # Keep the strided history/target views, materialize only future features.
+        calendar_train = future_provider.inputs(train_origins, args.out_len)
+        calendar_val = future_provider.inputs(val_origins, args.out_len)
+        print(f"[future features] {point_id}: {args.future_seasonal}, "
+              f"train={calendar_train.shape}, val={calendar_val.shape}", flush=True)
+        del future_provider
     set_seed(args.seed + point_idx)
     device = torch_device(args.device)
     config = default_config(args.model, hidden_size=args.hidden_size, dropout=args.dropout,
                             input_length=args.in_len if exp.samples_per_day == 24 else None)
+    config = model_future_config(config, args)
     loss_weights = None
     if args.loss_weighting == "physical":
         weights = tr.y_scale ** 2
@@ -198,6 +212,7 @@ def train_one(exp, args, point_id, root):
         "tcn_receptive_field": tcn_receptive_field(config["kernel_size"], config["dilations"]) if args.model == "tcn" else None,
         "point_order": list(exp.point_ids),
     }
+    saved.update(seasonal_metadata(exp, args.future_seasonal, args.seasonal_warmup_years, args.calendar_features, args.climatology_radius))
     for epoch in range(1, args.epochs+1):
         model.train()
         epoch_error, epoch_count = 0., 0
@@ -267,6 +282,7 @@ def train_one(exp, args, point_id, root):
 
 def run(args):
     """Run the train features workflow using its configured options."""
+    validate_seasonal_args(args)
     args.in_len, args.out_len = resolve_window_lengths(args.samples_per_day, args.in_len, args.out_len)
     if min(args.in_len, args.out_len, args.epochs, args.batch_size, args.patience) <= 0:
         raise ValueError("Window sizes, epochs, batch size and patience must be positive")
@@ -283,16 +299,35 @@ def run(args):
     if args.preflight:
         import json
         from .models.baselines import fit_seasonal, forecast_seasonal
-        report = audit_windows(exp)
+        train_origins = seasonal_training_origins(exp, args.future_seasonal, args.seasonal_warmup_years)
+        report = audit_windows(exp, train_origins=train_origins)
+        report["n_train_origins_before_warmup"] = int(len(exp.split.origins("train")))
+        all_origins = {"train": train_origins, "val": exp.split.origins("val"), "test": exp.split.origins("test")}
+        report.update(seasonal_metadata(exp, args.future_seasonal, args.seasonal_warmup_years,
+                                        args.calendar_features, args.climatology_radius))
         ids = select_points(exp.point_ids, args.points)
         for point in ids:
             tr = PointTransform(exp, exp.point_ids.index(point), args.feature_set,
                                 args.target_mode, args.climatology_radius, args.calendar_features)
+            provider = future_input_provider(tr, args)
             for name in ("train", "val", "test"):
-                origins = exp.split.origins(name)[[0, -1]]
+                origins = all_origins[name][[0, -1]]
                 x, y = tr.windows(origins, args.in_len, args.out_len)
                 np.testing.assert_allclose(tr.unscale(y, origins),
                     tr.y_raw[origins[:, None] + np.arange(1, args.out_len+1)], rtol=1e-5, atol=1e-4)
+                if provider is not None:
+                    features = provider.inputs(origins, args.out_len)
+                    if features.shape != (2, args.out_len, 8):
+                        raise ValueError("Invalid seasonal feature shape")
+                    np.testing.assert_array_equal(features[:, :, :6], tr.future_calendar(origins, args.out_len))
+                    if name != "train" and args.future_seasonal != "control":
+                        # Check exact baseline parity on the evaluation splits.
+                        climat, coeff = fit_seasonal(tr.y_raw, exp.features.dates,
+                                                     exp.split.train_end, args.climatology_radius)
+                        expected = forecast_seasonal(tr.y_raw, exp.features.dates, origins, args.out_len,
+                                                     climat, coeff if args.future_seasonal == "sar" else None).transpose(0, 2, 1)
+                        np.testing.assert_allclose(provider.physical(origins, args.out_len), expected, atol=1e-8, rtol=1e-8)
+                    report.setdefault("seasonal_feature_audit", {})[name] = provider.audit(all_origins[name], args.out_len)
         climate, phi = fit_seasonal(exp.features.targets, exp.features.dates,
                                    exp.split.train_end, args.climatology_radius)
         sar = forecast_seasonal(exp.features.targets, exp.features.dates,
@@ -314,12 +349,13 @@ def run(args):
             tr = PointTransform(exp, exp.point_ids.index(point), args.feature_set,
                                 args.target_mode, args.climatology_radius, args.calendar_features)
             for name in ("train", "val", "test"):
-                contiguous_window_views(tr, exp.split.origins(name), args.in_len, args.out_len,
+                contiguous_window_views(tr, all_origins[name], args.in_len, args.out_len,
                                         exp.split.train_stride if name == "train" else exp.split.eval_stride)
-            origins = exp.split.origins("train")[:2]
+            origins = train_origins[:2]
             x, y = tr.windows(origins, args.in_len, args.out_len)
             xb, yb = torch.from_numpy(x), torch.from_numpy(y)
-            future = tr.future_calendar(origins, args.out_len)
+            provider = future_input_provider(tr, args)
+            future = provider.inputs(origins, args.out_len) if provider is not None else tr.future_calendar(origins, args.out_len)
             cb = torch.from_numpy(future) if future is not None else None
             checks = {}
             for name in MODEL_NAMES:
@@ -327,6 +363,7 @@ def run(args):
                     continue
                 config = default_config(name, input_length=args.in_len if exp.samples_per_day == 24 else None,
                                         hidden_size=args.hidden_size, dropout=args.dropout)
+                config = model_future_config(config, args)
                 model = build_model(name, args.in_len, args.out_len, config,
                                     input_channels=x.shape[-1],
                                     calendar_channels=len(CALENDAR_FEATURE_NAMES) if cb is not None else 0)
@@ -337,11 +374,23 @@ def run(args):
                 if not all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None):
                     raise ValueError(f"{name}: nonfinite gradient")
                 checks[name] = {"output_shape": list(pred.shape), "backward": "ok"}
+                if provider is not None:
+                    # Test the actual decoder's dependency on the two added channels.
+                    model.eval()
+                    with torch.no_grad():
+                        modified = cb.clone()
+                        modified[:, :, 6:] += 1
+                        change = (model(xb, modified)-model(xb, cb)).abs().max().item()
+                    if not np.isfinite(change) or change <= 0:
+                        raise ValueError(f"{name}: seasonal feature path has no effect")
+                    checks[name].update(future_input_shape=list(cb.shape),
+                                        seasonal_feature_perturbation_max_change=change)
                 if name == "tcn":
                     checks[name]["receptive_field"] = tcn_receptive_field(config["kernel_size"], config["dilations"])
             report["neural_smoke_test"] = checks
         if args.experiment_dir is not None:
-            save_json(args.experiment_dir / "data_audit.json", report)
+            audit_name = "data_audit.json" if args.future_seasonal == "none" else f"data_audit_{args.future_seasonal}.json"
+            save_json(args.experiment_dir / audit_name, report)
         print(json.dumps(report, indent=2, ensure_ascii=False), flush=True)
         return report
     run_id = args.run_id or f"seed{args.seed}"
@@ -375,8 +424,9 @@ def run(args):
                 "test_end": exp.split.test_end,
             },
         }
+        bundle_config.update(seasonal_bundle_config(exp, args))
         bundle = prepare_experiment_bundle(args.experiment_dir, bundle_config)
-        root = bundle / "models" / experiment_variant(args.target_mode, args.calendar_features)
+        root = bundle / "models" / experiment_variant(args.target_mode, args.calendar_features, args.future_seasonal)
     else:
         root = base_folder(results_override=args.results_dir, target_mode=args.target_mode,
                            feature_set=args.feature_set, run_id=run_id, out_len=args.out_len,

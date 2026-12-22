@@ -31,6 +31,181 @@ CALENDAR_FEATURE_NAMES = (
 )
 
 
+
+# New feature experiment modes; "none" preserves the 5-day legacy path.
+SEASONAL_FEATURE_MODES = ("none", "climatology", "sar", "control")
+SEASONAL_FIT_POLICY = "expanding_year_start_train_frozen_eval_v1"
+
+
+def add_seasonal_feature_arguments(parser):
+    parser.add_argument("--future-seasonal", choices=SEASONAL_FEATURE_MODES, default="none",
+                        help="Feed climatology or SAR trajectory as known future features (raw target)")
+    parser.add_argument("--seasonal-warmup-years", type=int, default=5,
+                        help="Complete calendar years reserved for initial seasonal calibration")
+
+
+def validate_seasonal_args(args):
+    # For older programmatic callers without the new arguments.
+    args.future_seasonal = getattr(args, "future_seasonal", "none")
+    args.seasonal_warmup_years = getattr(args, "seasonal_warmup_years", 5)
+    if args.future_seasonal not in SEASONAL_FEATURE_MODES:
+        raise ValueError("Invalid future seasonal mode")
+    if args.future_seasonal != "none":
+        if (args.target_mode != "raw" or not args.calendar_features or args.samples_per_day != 24
+                or args.experiment_dir is None):
+            raise ValueError("Seasonal inputs require hourly raw + calendar + --experiment-dir")
+        if args.seasonal_warmup_years < 1:
+            raise ValueError("Reserve at least one full year for seasonal calibration")
+
+
+def seasonal_warmup_end(exp, years):
+    dates = exp.features.dates
+    first = dates[0].astype("datetime64[Y]")
+    if dates[0] != first:
+        first += np.timedelta64(1, "Y")
+    return int(np.searchsorted(dates, first + np.timedelta64(years, "Y")))
+
+
+def seasonal_training_origins(exp, mode, years):
+    origins = exp.split.origins("train")
+    if mode != "none":
+        origins = origins[origins + 1 >= seasonal_warmup_end(exp, years)]
+        if not len(origins):
+            raise ValueError("No complete training forecasts after seasonal calibration warmup")
+    return origins
+
+
+def future_feature_names(calendar, mode):
+    names = list(CALENDAR_FEATURE_NAMES) if calendar else []
+    if mode != "none":
+        names += [mode + "_sensible", mode + "_latent"]
+    return names
+
+
+def seasonal_metadata(exp, mode, years, calendar=True, radius=15):
+    info = {"future_seasonal": mode,
+            "future_feature_names": future_feature_names(calendar, mode)}
+    if mode != "none":
+        origins = seasonal_training_origins(exp, mode, years)
+        info.update(seasonal_fit_policy=SEASONAL_FIT_POLICY,
+                    seasonal_warmup_years=years, seasonal_climatology_radius=radius,
+                    seasonal_first_train_origin=str(exp.features.dates[origins[0]]),
+                    n_train_origins=int(len(origins)),
+                    future_fusion="joint_future_v1")
+    return info
+
+
+def seasonal_bundle_config(exp, args):
+    if args.future_seasonal == "none":
+        return {}
+    # Common across both variants: prevents incompatible data or warmup reuse.
+    return {"seasonal_fit_policy": SEASONAL_FIT_POLICY,
+            "seasonal_warmup_years": args.seasonal_warmup_years,
+            "n_train_origins": len(seasonal_training_origins(
+                exp, args.future_seasonal, args.seasonal_warmup_years)),
+            "future_fusion": "joint_future_v1"}
+
+
+class SeasonalFutureInputs:
+    """Causally generated future climatology/SAR, not observed future flux.
+
+    Train: expanding calibration ending before Jan 1 of the first target's
+    calendar year. Evaluate: freeze calibration at train_end, use only observed
+    origin value for SAR. Raw values are normalized on the same train-only
+    target scale as the raw NN targets.
+    """
+    def __init__(self, transform, mode, years):
+        if mode not in ("climatology", "sar", "control") or transform.mode != "raw":
+            raise ValueError("Seasonal features require raw targets and an explicit mode")
+        if not transform.use_calendar_features:
+            raise ValueError("Seasonal features require calendar channels")
+        self.tr, self.mode, self.years = transform, mode, years
+        self.exp = transform.exp
+        self.dates = self.exp.features.dates
+        self.train_end = self.exp.split.train_end
+        self.warmup_end = seasonal_warmup_end(self.exp, years)
+        self._fits = {}
+
+    def fit_ends(self, origins, horizon):
+        origins = np.asarray(origins, dtype=np.int64)
+        if (origins.ndim != 1 or not origins.size or origins.min() < 0
+                or horizon < 1 or origins.max() + horizon >= len(self.dates)):
+            raise ValueError("Invalid seasonal feature origins")
+        train = origins + 1 < self.train_end
+        if np.any(train & (origins + horizon >= self.train_end)):
+            raise ValueError("Training horizon crosses train boundary")
+        ends = np.full(len(origins), self.train_end, dtype=np.int64)
+        years = self.dates[origins[train]+1].astype("datetime64[Y]")
+        ends[train] = np.searchsorted(self.dates, years)
+        if np.any(ends > origins+1) or np.any(ends[train] < self.warmup_end):
+            raise ValueError("Seasonal calibration would use unavailable observations or insufficient warmup")
+        return ends
+
+    def _fit(self, end):
+        end = int(end)
+        if end not in self._fits:
+            # fit_seasonal's prefix slice is strictly exclusive at end.
+            climate, phi = fit_seasonal(self.tr.y_raw, self.dates, end,
+                                       radius=self.tr.climatology_radius)
+            self._fits[end] = (climate, phi)
+        return self._fits[end]
+
+    def _physical_chunk(self, origins, horizon, ends):
+        lead = np.arange(1, horizon+1)
+        ix = origins[:, None] + lead[None, :]
+        if self.mode == "control":
+            return np.broadcast_to(self.tr.y_mean, (*ix.shape, 2)).copy()
+        out = np.empty((*ix.shape, 2), dtype=np.float64)
+        for end in np.unique(ends):
+            mask = ends == end
+            climate, phi = self._fit(end)
+            pred = climate[self.tr.doy[ix[mask]]]
+            if self.mode == "sar":
+                now = origins[mask]
+                last = self.tr.y_raw[now] - climate[self.tr.doy[now]]
+                pred += last[:, None, :] * phi[None, None, :] ** lead[None, :, None]
+            out[mask] = pred
+        return out
+
+    def physical(self, origins, horizon):
+        origins = np.asarray(origins, dtype=np.int64)
+        return self._physical_chunk(origins, horizon, self.fit_ends(origins, horizon))
+
+    def inputs(self, origins, horizon, chunk=2048):
+        """[batch, horizon, 8], built in bounded chunks once per point."""
+        origins = np.asarray(origins, dtype=np.int64)
+        ends = self.fit_ends(origins, horizon)
+        output = np.empty((len(origins), horizon, 8), dtype=np.float32)
+        for start in range(0, len(origins), chunk):
+            sl = slice(start, start+chunk)
+            raw = self._physical_chunk(origins[sl], horizon, ends[sl])
+            output[sl, :, :6] = self.tr.future_calendar(origins[sl], horizon)
+            output[sl, :, 6:] = (raw-self.tr.y_mean)/self.tr.y_scale
+        if not np.isfinite(output).all():
+            raise ValueError("Nonfinite future seasonal features")
+        return output
+
+    def audit(self, origins, horizon):
+        ends = self.fit_ends(origins, horizon)
+        return {"n_origins": len(origins), "min_fit_end": int(ends.min()),
+                "max_fit_end": int(ends.max()),
+                "n_fit_periods": int(len(np.unique(ends))),
+                "first_fit_last_date": str(self.dates[ends[0]-1]),
+                "last_fit_last_date": str(self.dates[ends[-1]-1]),
+                "all_fit_ends_at_or_before_origin": bool(np.all(ends <= origins+1))}
+
+
+def future_input_provider(transform, args):
+    return (None if args.future_seasonal == "none" else
+            SeasonalFutureInputs(transform, args.future_seasonal, args.seasonal_warmup_years))
+
+
+def model_future_config(config, args):
+    if args.future_seasonal != "none":
+        config = {**config, "future_fusion": "joint_future_v1", "future_channels": 8}
+    return config
+
+
 def add_window_arguments(parser):
     parser.add_argument("--in-len", type=int, default=None,
                         help="History in observations; hourly default 336 (14 days), daily 60")
@@ -38,7 +213,7 @@ def add_window_arguments(parser):
                         help="Horizon in observations; hourly default 120 (5 days), daily 14")
 
 
-def audit_windows(exp):
+def audit_windows(exp, train_origins=None):
     """Check all origin sets and describe the exact date intervals, without fitting models."""
     s = exp.split
     dates = exp.features.dates
@@ -66,7 +241,7 @@ def audit_windows(exp):
     for name, lo, hi in (("train", 0, s.train_end),
                          ("val", s.val_start, s.val_end),
                          ("test", s.test_start, s.test_end)):
-        origins = s.origins(name)
+        origins = (train_origins if name == "train" and train_origins is not None else s.origins(name))
         if not len(origins) or origins[0] - s.in_len + 1 < 0:
             raise ValueError(f"{name}: no valid historical windows")
         if origins[0] + 1 < lo or origins[-1] + s.out_len >= hi:
@@ -131,11 +306,14 @@ def make_calendar_features(dates: np.ndarray) -> np.ndarray:
     )).astype(np.float32)
 
 
-def experiment_variant(target_mode: str, use_calendar_features: bool) -> str:
+def experiment_variant(target_mode: str, use_calendar_features: bool, future_seasonal="none") -> str:
     """Return a stable folder name for one target/calendar experiment variant."""
     if target_mode not in TARGET_MODES:
         raise ValueError(f"Unsupported target mode: {target_mode}")
-    return f"{target_mode}_{'calendar' if use_calendar_features else 'no_calendar'}"
+    base = f"{target_mode}_{'calendar' if use_calendar_features else 'no_calendar'}"
+    if future_seasonal not in SEASONAL_FEATURE_MODES:
+        raise ValueError("Invalid future seasonal mode")
+    return base if future_seasonal == "none" else f"{base}_{future_seasonal}"
 
 
 def prepare_experiment_bundle(directory, config: dict) -> Path:
@@ -169,7 +347,8 @@ def prepare_experiment_bundle(directory, config: dict) -> Path:
             "models_directory": "models",
             "evaluations_directory": "evaluations",
             "summary_files": ["summary.csv", "summary.json", "summary_by_channel_day.csv"],
-            "variants": ["anomaly_no_calendar", "raw_calendar", "anomaly_calendar"],
+            "variants": ["anomaly_no_calendar", "raw_calendar", "anomaly_calendar",
+                         "raw_calendar_climatology", "raw_calendar_sar", "raw_calendar_control"],
             "note": "Archive this directory to preserve checkpoints, predictions, metrics and metadata.",
         }
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root,
