@@ -354,8 +354,8 @@ def draw_3d_hist(files_path_prefix: str,
 
     date_start = datetime.datetime(1979, 1, 1, 0, 0) + datetime.timedelta(days=time_start)
     date_end = datetime.datetime(1979, 1, 1, 0, 0) + datetime.timedelta(days=time_end)
-    fig.suptitle("Joint distribution of sensible and latent fluxes\n" +
-                 f"{date_start.strftime('%Y-%m-%d')} - {date_end.strftime('%Y-%m-%d')}", fontsize=30)
+    # fig.suptitle("Joint distribution of sensible and latent fluxes\n" +
+                 # f"{date_start.strftime('%Y-%m-%d')} - {date_end.strftime('%Y-%m-%d')}", fontsize=30)
     ax.set_xlabel("Sensible", fontsize=20, labelpad=20)
     ax.set_ylabel("Latent", fontsize=20, labelpad=20)
 
@@ -397,6 +397,6 @@ def plot_fluxes_2d(files_path_prefix: str,
 
     date_start = datetime.datetime(1979, 1, 1, 0, 0) + datetime.timedelta(days=time_start)
     date_end = datetime.datetime(1979, 1, 1, 0, 0) + datetime.timedelta(days=time_end)
-    fig.suptitle(f"{date_start.strftime('%d.%m.%Y')} - {date_end.strftime('%d.%m.%Y')}")
+    # fig.suptitle(f"{date_start.strftime('%d.%m.%Y')} - {date_end.strftime('%d.%m.%Y')}")
     fig.savefig(files_path_prefix + f'Func_repr/fluxes_distribution/fluxes_2D_{time_start:05d}.png')
     return

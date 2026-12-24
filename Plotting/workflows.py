@@ -60,6 +60,8 @@ def _map_cmap(name=""):
         return BLUE_WHITE_RED
     if name in POSITIVE_RED_NAMES:
         return WHITE_RED
+    if name == "Pressure":
+        return "RdYlBu_r"
     return "viridis"
 
 
@@ -102,9 +104,9 @@ def _coefficient_layout(coefficient: str, channels_num: int):
                 axis_order=tuple((0, idx) for idx in range(channels_num)))
 
 
-def _draw_map(ax, data, title, *, video_frames=False, name="", norm=None):
+def _draw_map(ax, data, title, *, video_frames=False, name="", norm=None, cmap=None):
     """Draw one geographic grid with English labels; Russian alternatives are kept."""
-    im = ax.imshow(np.ma.masked_invalid(data), cmap=_map_cmap(name), norm=_map_norm(data, name) if norm is None else norm, origin="upper")
+    im = ax.imshow(np.ma.masked_invalid(data), cmap=_map_cmap(name) if cmap is None else cmap, norm=_map_norm(data, name) if norm is None else norm, origin="upper")
     if video_frames:
         ax.set_title(title)
     ax.set_xlabel("Longitude")
@@ -113,28 +115,10 @@ def _draw_map(ax, data, title, *, video_frames=False, name="", norm=None):
 
 
 def plot_variables(files_path_prefix, start_year, end_year, *, day=0, video_frames=False):
-    """Create paired heat-flux and three-variable maps for one observation day."""
-    root = Path(files_path_prefix)
-    outputs = []
-    for group, folder in (("sensible latent", "Sensible-Latent"),
-                          ("Flux SST Pressure", "Flux-SST-Pressure")):
-        names = group.split()
-        fields = [load_field(root, name, start_year, end_year) for name in names]
-        if any(day < 0 or day >= len(field) for field in fields):
-            raise IndexError("Requested day is outside the available input files")
-        fig, axes = plt.subplots(1, len(names), figsize=(6 * len(names), 5), squeeze=False)
-        for ax, name, array in zip(axes[0], names, fields):
-            im = _draw_map(ax, array[day], NAMES_EN[name], video_frames=video_frames)
-            from Plotting.map_workflows import _set_decimal_colorbar
-            _set_decimal_colorbar(fig.colorbar(im, ax=ax, shrink=0.8))
-        timestamp = BASE_DATE + timedelta(days=start_label(start_year) - 1 + day)
-        if video_frames:
-            fig.suptitle(frame_date(timestamp))
-        fig.tight_layout()
-        outputs.append(save_figure(fig, plot_path(root, "Variables", folder, resolution_folder(1),
-                                                 f"{map_frame_prefix(video_frames, period=(start_year, end_year))}{day:05d}.png"), dpi=200))
-        plt.close(fig)
-    return outputs
+    """Render a daily observation via the current map workflow."""
+    from Plotting.map_workflows import plot_variables as render_variables
+    return render_variables(files_path_prefix, start_year, end_year,
+                            start=day, stop=day + 1, video_frames=video_frames)
 
 
 def _spectral_quantile_edges(series, n_bins, scratch_dir, *, chunk_elements=1_000_000):
@@ -270,18 +254,28 @@ def plot_mean_year(files_path_prefix, category, name, start_year, end_year,
         ax.plot(np.arange(len(data)), data)
         ax.set_xlabel("Day of climatological year")
         ax.set_ylabel("Mean value")
-        fig.suptitle(f"Annual climatology: {NAMES_EN.get(name, name)}")
+        if video_frames:
+            fig.suptitle(f"Annual climatology: {NAMES_EN.get(name, name)}")
         fig.tight_layout()
         outputs.append(save_figure(fig, plot_path(root, "Mean Year", category,
                                                    f"{name}_{start_year}-{end_year}.png")))
         plt.close(fig)
     else:
+        from Plotting.map_workflows import (
+            INTEGER_COLORBAR_NAMES, _mean_year_cmap, _mean_year_norms,
+            _set_integer_colorbar,
+        )
+        norms = _mean_year_norms(data, name, day_indices)
         channels = (data[:, channel] for channel in range(data.shape[1])) if data.ndim == 4 else (data,)
         for channel_number, channel in enumerate(channels):
             fig, axes = plt.subplots(2, 3, figsize=(16, 9))
             for ax, index in zip(axes.flat, day_indices):
-                im = _draw_map(ax, channel[index], f"{NAMES_EN.get(name, name)} — day {index + 1}", video_frames=video_frames)
-                fig.colorbar(im, ax=ax, shrink=0.72)
+                im = _draw_map(ax, channel[index], f"{NAMES_EN.get(name, name)} — day {index + 1}",
+                               video_frames=video_frames, name=name, norm=norms[channel_number],
+                               cmap=_mean_year_cmap(name, norms[channel_number]))
+                colorbar = fig.colorbar(im, ax=ax, shrink=0.72)
+                if name in INTEGER_COLORBAR_NAMES:
+                    _set_integer_colorbar(colorbar, im.norm)
             description = (f" — component {channel_number + 1}" if data.ndim == 4 else "")
             if video_frames:
                 fig.suptitle(f"{start_year}–{end_year - 1}")

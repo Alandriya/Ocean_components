@@ -90,7 +90,7 @@ def draw_3D(files_path_prefix,
     Y = range(0, 181)
     X, Y = np.meshgrid(X, Y)
     fig = plt.figure(figsize=(components_amount * 10, 30))
-    fig.suptitle(f'{flux_type}\n {date.strftime("%Y-%m-%d")}', fontsize=30)
+    # fig.suptitle(f'{flux_type}\n {date.strftime("%Y-%m-%d")}', fontsize=30)
 
     # means
     for comp in range(components_amount):
@@ -340,7 +340,7 @@ def plot_hist(window, step=1, detected_params = None, means=None, sigmas=None, w
         axes.plot(x, mixture_values)
 
     # print(weights)
-    fig.suptitle(f'n = {len(window)}, bins = {bins}')
+    # fig.suptitle(f'n = {len(window)}, bins = {bins}')
     fig.savefig(files_path_prefix + f'Components/tmp/hist_step_{step}.png')
     plt.close(fig)
     return

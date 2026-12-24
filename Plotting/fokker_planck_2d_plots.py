@@ -314,11 +314,11 @@ def plot_fp2d_stationary_comparison(
             ax.set_xlabel(names[0])
             ax.set_ylabel(names[1])
 
-        fig.suptitle(
-            f"Stationary 2D Fokker-Planck comparison: "
-            f"{start_year}-{end_year}, {bins[0]}x{bins[1]}",
-            fontsize=15,
-        )
+        # fig.suptitle(
+            # f"Stationary 2D Fokker-Planck comparison: "
+            # f"{start_year}-{end_year}, {bins[0]}x{bins[1]}",
+            # fontsize=15,
+        # )
         fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
 
     folder = root / "Plots" / "Functional" / "FokkerPlanck2D/"

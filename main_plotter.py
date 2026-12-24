@@ -36,7 +36,7 @@ def main():
     set_plot_language(plot_language)
 
     # Add panel captions and an observation date to geographic video frames.
-    video_frames = True
+    video_frames = False
     samples_per_day = 1  # 1 = daily, 24 = hourly maps/videos
     hourly_end_year = 2027  # exclusive; must match the coefficient calculation period
 
@@ -67,7 +67,7 @@ def main():
     # names = ("Flux", "Pressure")
 
     method = "sp"
-    coefficient = "F"
+    coefficient = "FS"
     # --------------------------------------------------------------------------
     # STATIONARY SPATIAL: render cached anomalies, PDF quintiles, classes.
     # task = "stationary_spatial"   # all three plot types
@@ -88,6 +88,8 @@ def main():
     # --------------------------------------------------------------------------
     # VARIABLES: maps of fluxes, sea-surface temperature and pressure.
     # task = "variables"
+    variables_date = "2026-01-01"  # None = use first_day/last_day instead
+    variables_image_format = "png"  # or "png" for publication maps or webp
 
     # --------------------------------------------------------------------------
     # EIGENVALUES: visualize saved eigenvalue and singular-value modes.
@@ -99,13 +101,13 @@ def main():
 
     # --------------------------------------------------------------------------
     # MEAN YEAR: visualize the annual climatology of a selected variable.
-    # task = "mean_year"
+    task = "mean_year"
     # mean_year_source = "Variables"
     # mean_year_name = "Pressure"
     # mean_year_source = "Coefficients"  # 2D A/B/B_with_reg
     mean_year_source = "Derived"  # C/F/FS
     # mean_year_source = "Coefficients_1d"
-    mean_year_name = "C"
+    mean_year_name = "FS"
     mean_year_variable = "Pressure"
     mean_year_bins_1d = 144
     # Coefficients_1d uses shared method; Coefficients/Derived use names, method, n_bins_2d below.
@@ -218,7 +220,7 @@ def main():
     # FOKKER-PLANCK 2D COMPARISON:
     # empirical joint density, stationary FP density, differences and marginals.
     # task = "fokker_planck_2d_compare"
-    task = "copula_fp2d_compare"  # compare cached common-grid masses; run main.py first
+    # task = "copula_fp2d_compare"  # compare cached common-grid masses; run main.py first
     fp2d_plot_method = "sp"
     fp2d_plot_bins = (80, 80)
     fp2d_relative_floor = 0.01
@@ -263,11 +265,18 @@ def main():
             figures=chosen, monochrome=monochrome, video_frames=video_frames,
         )
     if task == "variables":
+        # The saved daily 1979-2026 period label is nominal; actual data length
+        # determines whether January 1, 2026 is present.
+        if samples_per_day == 1 and variables_date is not None:
+            observation = datetime.date.fromisoformat(variables_date)
+            first_day = (observation - datetime.date(start_year, 1, 1)).days
+            last_day = first_day + 1
         return plot_variables(
             files_path_prefix, start_year, end_year,
             start=first_hour if samples_per_day == 24 else first_day,
             stop=last_hour if samples_per_day == 24 else last_day,
             samples_per_day=samples_per_day, step=hour_step, video_frames=video_frames,
+            image_format=variables_image_format,
         )
     if task == "eigenvalues":
         return plot_spectral_modes(

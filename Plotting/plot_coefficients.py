@@ -467,9 +467,9 @@ def plot_estimate_ab_distributions(files_path_prefix: str,
     fig, axs = plt.subplots(1, 2, figsize=(15, 8))
     date_start = datetime.datetime(1979, 1, 1, 0, 0) + datetime.timedelta(days=time_start)
     date_end = datetime.datetime(1979, 1, 1, 0, 0) + datetime.timedelta(days=time_end)
-    fig.suptitle(
-        f"a1 and a2 distributions at ({point[0]}, {point[1]})\n {date_start.strftime('%d.%m.%Y')} - {date_end.strftime('%d.%m.%Y')}",
-        fontsize=20)
+    # fig.suptitle(
+        # f"a1 and a2 distributions at ({point[0]}, {point[1]})\n {date_start.strftime('%d.%m.%Y')} - {date_end.strftime('%d.%m.%Y')}",
+        # fontsize=20)
 
     # fig.suptitle(
     #     f"Max of a1 and a2 \n {date_start.strftime('%d.%m.%Y')} - {date_end.strftime('%d.%m.%Y')}",

@@ -265,7 +265,7 @@ def plot_1d_predictions(files_path_prefix: str,
     days_str = [(start_day + datetime.timedelta(days=d)).strftime('%d.%m.%Y') for d in range(days_prediction)]
     plt.plot(days_str, y_test, c='r', label='Test values')
     plt.plot(days_str, y_predict, '-o', c='b', label='Prediction')
-    fig.suptitle(f'Prediction of point {point_idx} in cluster {cluster_idx}')
+    # fig.suptitle(f'Prediction of point {point_idx} in cluster {cluster_idx}')
     plt.legend()
     plt.tight_layout()
     if not os.path.exists(files_path_prefix + f'videos/Forecast/1d'):
@@ -310,7 +310,7 @@ def plot_train_loss(files_path_prefix, loss_arr, start_year, end_year, model_nam
     if not os.path.exists(files_path_prefix + f'videos/Forecast/Loss'):
         os.mkdir(files_path_prefix + f'videos/Forecast/Loss')
     fig = plt.figure(figsize=(10, 5))
-    fig.suptitle(f'{model_name} loss, training on {start_year} - {end_year}')
+    # fig.suptitle(f'{model_name} loss, training on {start_year} - {end_year}')
     x = np.linspace(1, len(loss_arr), len(loss_arr)//2, dtype=int)
     plt.plot(loss_arr, '-o', label='Train loss')
     plt.xticks(x)

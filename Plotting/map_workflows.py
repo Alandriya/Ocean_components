@@ -3,7 +3,7 @@
 Coefficient A frames default to a fixed, signed nonlinear colour scale,
 physical-value isolines and shared limits across the requested time interval.
 The video_frames option adds localized panel captions and actual observation dates.
-The numerical color scales and source arrays are unchanged.
+Climatological maps use shared physical-value limits; source arrays are unchanged.
 """
 
 from __future__ import annotations
@@ -54,6 +54,13 @@ NAMES_RU = {
     "B_with_reg": "Коэффициент B (с регуляризацией)",
 }
 
+VARIABLE_NAMES_RU = {
+    **NAMES_RU,
+    "sensible": "Явный тепловой поток",
+    "latent": "Скрытый тепловой поток",
+    "Flux": "Суммарный тепловой поток",
+}
+
 LON_BOUNDS = (-90.0, 0.0)
 LAT_BOUNDS = (0.0, 80.0)
 LON_TICKS = [-90, -60, -30, 0]
@@ -68,6 +75,10 @@ BLUE_WHITE_RED = LinearSegmentedColormap.from_list(
 WHITE_RED = LinearSegmentedColormap.from_list(
     "white_red", ["#fff5f0", "#c1121f"], N=256
 )
+B_SIGNED = LinearSegmentedColormap.from_list(
+    "B_signed", ["#08306b", "#4292c6", "#ffffff", "#fb6a4a", "#67000d"], N=1025
+)
+INTEGER_COLORBAR_NAMES = {"A", "B", "B_with_reg"}
 RU_MONTHS_GENITIVE = [
     "января", "февраля", "марта", "апреля", "мая", "июня",
     "июля", "августа", "сентября", "октября", "ноября", "декабря",
@@ -138,8 +149,88 @@ def _map_cmap(name=""):
     if name == "SST":
         return "YlOrBr"
     if name == "Pressure":
-        return "BuPu"
+        return "RdYlBu_r"
     return "viridis"
+
+
+def _pressure_norm(data):
+    """Expand daily pressure contrast using finite 2nd and 98th percentiles (Pa)."""
+    values = np.asarray(np.ma.masked_invalid(data).compressed(), dtype=float)
+    if values.size:
+        low, high = map(float, np.percentile(values, [2, 98]))
+        if low < high:
+            return mcolors.Normalize(vmin=low, vmax=high)
+    return _data_norm(values, "Pressure")
+
+
+def _mean_year_norm(data, name, day_indices):
+    """Use exact finite extrema of the displayed climatological dates."""
+    if name == "C":
+        return mcolors.TwoSlopeNorm(vmin=-1.0, vcenter=0.0, vmax=1.0)
+    lo, hi = np.inf, -np.inf
+    for index in day_indices:
+        field = np.asarray(data[index])
+        finite = field[np.isfinite(field)]
+        if finite.size:
+            lo = min(lo, float(finite.min()))
+            hi = max(hi, float(finite.max()))
+    if not np.isfinite(lo):
+        return _data_norm(np.array([lo, hi]), name)
+    if lo == hi:
+        if name not in POSITIVE_RED_NAMES:
+            return _data_norm(np.array([lo, hi]), name)
+        # Keep a finite, non-singular scale for constant diffusion fields.
+        if lo == 0:
+            hi = 1.0
+        else:
+            delta = 0.01 * abs(lo)
+            lo, hi = lo - delta, hi + delta
+    if name in POSITIVE_RED_NAMES:
+        # Keep the exact common extrema. A signed range needs separate color
+        # contrast on either side of zero, rather than a red midpoint at zero.
+        if lo < 0 < hi:
+            norm, _, _ = _coefficient_a_signed_scale(lo, hi, 0.5, 0.5)
+            return norm
+        if lo >= 0:
+            return mcolors.PowerNorm(gamma=0.5, vmin=lo, vmax=hi)
+        # Negative-only cross terms: apply the same power to their magnitude,
+        # without expanding the common physical limits to include zero.
+        def forward(x):
+            """Transform negative physical values monotonically."""
+            return -np.sqrt(np.maximum(-np.asarray(x, dtype=float), 0.0))
+
+        def inverse(y):
+            """Invert the negative square-root transform."""
+            return -np.square(np.asarray(y, dtype=float))
+
+        return mcolors.FuncNorm((forward, inverse), vmin=lo, vmax=hi, clip=True)
+    return _data_norm(None, name, vmin=lo, vmax=hi)
+
+
+def _mean_year_cmap(name, norm):
+    """Match the diffusion palette to the actual sign range of its common norm."""
+    if name in POSITIVE_RED_NAMES:
+        if norm.vmin < 0 < norm.vmax:
+            return B_SIGNED
+        if norm.vmax <= 0:
+            return "Blues_r"
+        return "Reds"
+    return _map_cmap(name)
+
+
+def _mean_year_norms(data, name, day_indices, pair=None):
+    """Share limits across comparable channels, never across different physical units."""
+    if data.ndim != 4:
+        return [_mean_year_norm(data, name, day_indices)]
+    same_units = pair is None or pair[0] == pair[1] or set(pair) <= {"sensible", "latent", "Flux"}
+    if same_units or name not in {"A", "B", "B_with_reg", "FS"}:
+        return [_mean_year_norm(data, name, day_indices)] * data.shape[1]
+    if name in POSITIVE_RED_NAMES and data.shape[1] == 4:
+        # B12 and B21 share product units even for unlike variables.
+        cross = _mean_year_norm(data[:, 2:4], name, day_indices)
+        return [_mean_year_norm(data[:, i], name, day_indices) for i in (0, 1)] + [cross, cross]
+    return [_mean_year_norm(data[:, channel], name, day_indices)
+            for channel in range(data.shape[1])]
 
 
 def _draw_map(ax, data, title, *, name="", cmap=None, vmin=None, vmax=None,
@@ -189,15 +280,15 @@ def _set_integer_colorbar(colorbar, norm, count=7):
     _set_decimal_colorbar(colorbar)
 
 
-def _add_colorbar(fig, ax, image):
+def _add_colorbar(fig, ax, image, *, extend="neither", integer_ticks=False):
     """Add a colorbar with readable ticks for linear and nonlinear norms."""
     divider = make_axes_locatable(ax)
     cax = divider.append_axes("right", size="3.0%", pad=0.035)
 
-    colorbar = fig.colorbar(image, cax=cax)
+    colorbar = fig.colorbar(image, cax=cax, extend=extend)
     colorbar.ax.tick_params(labelsize=9, pad=2)
 
-    if isinstance(image.norm, mcolors.PowerNorm):
+    if integer_ticks or isinstance(image.norm, mcolors.PowerNorm):
         _set_integer_colorbar(colorbar, image.norm)
     else:
         _set_decimal_colorbar(colorbar)
@@ -278,9 +369,14 @@ def _mean_year_context(category, name, *, pair=None, method=None,
 
 
 def _plot_six_maps(data_cube, name, title, *, saved_to, dpi=300,
-                   cmap=None, vmin=None, vmax=None, video_frames=False,
+                   cmap=None, vmin=None, vmax=None, norm=None, video_frames=False,
                    day_indices=(45, 104, 165, 226, 287, 348)):
     """Render six climatological snapshots in the lambdas/eigenvalues style."""
+    if norm is None:
+        norm = (_mean_year_norm(data_cube, name, day_indices)
+                if vmin is None and vmax is None else _data_norm(None, name, vmin=vmin, vmax=vmax))
+    if cmap is None:
+        cmap = _mean_year_cmap(name, norm)
     fig, axes = plt.subplots(2, 3, figsize=(16, 9), squeeze=False,
                              constrained_layout=False)
     fig.subplots_adjust(left=0.04, right=0.968, bottom=0.065, top=0.90,
@@ -293,23 +389,23 @@ def _plot_six_maps(data_cube, name, title, *, saved_to, dpi=300,
             _calendar_label(index),
             name=name, video_frames=video_frames,
             cmap=cmap,
-            vmin=vmin,
-            vmax=vmax,
+            norm=norm,
             show_x_labels=(row == 1),
             show_y_labels=(col == 0),
         )
-        _add_colorbar(fig, ax, image)
+        _add_colorbar(fig, ax, image, integer_ticks=name in INTEGER_COLORBAR_NAMES)
     if video_frames:
         fig.suptitle(f"{_calendar_label(day_indices[0])} – {_calendar_label(day_indices[-1])}", fontsize=17, y=0.965)
         for ax in axes.flat:
             ax.set_title(f"{NAMES_RU.get(name, name) if get_plot_language() == 'ru' else NAMES_EN.get(name, name)} — {ax.get_title()}", fontsize=12)
+    _fit_colorbar_layout(fig, {"ncols": 3})
     output = save_figure(fig, saved_to, dpi=dpi, bbox_inches="tight", pad_inches=0.08)
     plt.close(fig)
     return output
 
 
 def plot_variables(files_path_prefix, start_year, end_year, *, start=0, stop=1, video_frames=False,
-                   samples_per_day=1, step=1):
+                   samples_per_day=1, step=1, image_format="png"):
     """Create paired heat-flux and three-variable maps for requested days.
 
     Parameters
@@ -321,15 +417,22 @@ def plot_variables(files_path_prefix, start_year, end_year, *, start=0, stop=1, 
     start, stop : int
         Zero-based half-open local observation interval.
     video_frames : bool
-        Add variable captions and observation date; use a distinct filename prefix.
+        Add an observation-date suptitle and preserve video-sequence filenames.
+    image_format : str
+        Publication image format ("png" or "webp"); video frames remain PNG.
     """
     if samples_per_day == 24:
         return plot_hourly_fluxes(files_path_prefix, start_year, end_year,
                                   start=start, stop=stop, step=step, video_frames=video_frames)
     if samples_per_day != 1:
         raise ValueError("samples_per_day must be 1 or 24")
+    if image_format not in ("png", "webp"):
+        raise ValueError("image_format must be 'png' or 'webp'")
+    if not isinstance(step, int) or step < 1:
+        raise ValueError("step must be a positive integer")
     root = Path(files_path_prefix)
     outputs = []
+    labels = VARIABLE_NAMES_RU if get_plot_language() == "ru" else NAMES_EN
     if start < 0 or stop < start:
         raise ValueError("Expected 0 <= start <= stop")
     for group, folder in (("sensible latent", "Sensible-Latent"),
@@ -338,24 +441,39 @@ def plot_variables(files_path_prefix, start_year, end_year, *, start=0, stop=1, 
         fields = [load_field(root, name, start_year, end_year) for name in names]
         if any(stop > len(field) for field in fields):
             raise IndexError("Requested day interval is outside the available input files")
-        for day in range(start, stop):
+        for day in range(start, stop, step):
             fig, axes = plt.subplots(1, len(names), figsize=(6.8 * len(names), 5.6), squeeze=False,
                                      constrained_layout=False)
             fig.subplots_adjust(left=0.055, right=0.935, bottom=0.075,
-                                top=0.86 if video_frames else 0.965, wspace=0.19)
+                                top=0.86 if video_frames else 0.91, wspace=0.19)
             for ax, name, array in zip(axes[0], names, fields):
-                image = _draw_map(ax, array[day], (NAMES_RU if get_plot_language() == "ru" else NAMES_EN).get(name, name), name=name, video_frames=video_frames,
-                                  show_y_labels=(ax is axes[0][0]))
-                _add_colorbar(fig, ax, image)
+                field = array[day]
+                norm = _pressure_norm(field) if name == "Pressure" else None
+                image = _draw_map(ax, field, labels[name], name=name, video_frames=video_frames,
+                                  norm=norm, show_y_labels=(ax is axes[0][0]))
+                if not video_frames:
+                    ax.set_title(labels[name], fontsize=13, pad=7)
+                if name == "Pressure":
+                    finite = np.asarray(field)[np.isfinite(field)]
+                    low = finite.size and finite.min() < norm.vmin
+                    high = finite.size and finite.max() > norm.vmax
+                    extend = "both" if low and high else "min" if low else "max" if high else "neither"
+                    _add_colorbar(fig, ax, image, extend=extend)
+                else:
+                    _add_colorbar(fig, ax, image)
             timestamp = BASE_DATE + timedelta(days=start_label(start_year) - 1 + day)
             if video_frames:
                 fig.suptitle(frame_date(timestamp))
             _fit_colorbar_layout(fig, {"ncols": len(names)})
+            if video_frames:
+                filename = f"{map_frame_prefix(True, period=(start_year, end_year))}{day:05d}.png"
+            else:
+                day_of_year = (timestamp - date(timestamp.year, 1, 1)).days
+                filename = f"{timestamp.year}_{day_of_year:05d}_{len(names)}d.{image_format}"
+            save_options = {"pil_kwargs": {"lossless": True}} if filename.endswith(".webp") else {}
             outputs.append(save_figure(
-                fig,
-                plot_path(root, "Variables", folder, resolution_folder(1),
-                          f"{map_frame_prefix(video_frames, period=(start_year, end_year))}{day:05d}.png"),
-                dpi=200,
+                fig, plot_path(root, "Variables", folder, resolution_folder(1), filename),
+                dpi=200 if video_frames else 300, **save_options,
             ))
             plt.close(fig)
     return outputs
@@ -445,12 +563,14 @@ def plot_mean_year(files_path_prefix, category, name, start_year, end_year,
         ax.plot(np.arange(len(data)), data)
         ax.set_xlabel("День климатологического года")
         ax.set_ylabel("Среднее значение")
-        fig.suptitle(title)
+        if video_frames:
+            fig.suptitle(title)
         fig.tight_layout()
         outputs.append(save_figure(fig, plot_path(root, "Mean Year", *parts,
                                                    f"{name}_{start_year}-{end_year}.png")))
         plt.close(fig)
     else:
+        norms = _mean_year_norms(data, name, day_indices, pair)
         if data.ndim == 4:
             for channel_number in range(data.shape[1]):
                 channel = data[:, channel_number]
@@ -462,9 +582,7 @@ def plot_mean_year(files_path_prefix, category, name, start_year, end_year,
                     channel_title,
                     saved_to=plot_path(root, "Mean Year", *parts, *frame_directory(video_frames),
                                        f"{name}_{start_year}-{end_year}{suffix}.png"),
-                    cmap="Reds" if name == "B" else None,
-                    vmin=-1.0 if name == "C" else None,
-                    vmax=1.0 if name == "C" else None,
+                    norm=norms[channel_number],
                     video_frames=video_frames, day_indices=day_indices,
                 ))
         else:
@@ -474,9 +592,7 @@ def plot_mean_year(files_path_prefix, category, name, start_year, end_year,
                 title,
                 saved_to=plot_path(root, "Mean Year", *parts, *frame_directory(video_frames),
                                    f"{name}_{start_year}-{end_year}.png"),
-                cmap="Reds" if name == "B" else None,
-                vmin=-1.0 if name == "C" else None,
-                vmax=1.0 if name == "C" else None,
+                norm=norms[0],
                 video_frames=video_frames, day_indices=day_indices,
             ))
     return outputs

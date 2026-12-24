@@ -27,9 +27,9 @@ def plot_Kor_Bel_histograms(files_path_prefix: str,
     date_start = datetime.datetime(2019, 1, 1, 0, 0) + datetime.timedelta(days=time_start)
     date_end = datetime.datetime(2019, 1, 1, 0, 0) + datetime.timedelta(days=time_end)
     fig, axs = plt.subplots(figsize=(15, 15))
-    fig.suptitle(
-        f"{flux_type} data at ({point[0]}, {point[1]}): {date_start.strftime('%d.%m.%Y')}-{date_end.strftime('%d.%m.%Y')}",
-        fontsize=26, fontweight='bold')
+    # fig.suptitle(
+        # f"{flux_type} data at ({point[0]}, {point[1]}): {date_start.strftime('%d.%m.%Y')}-{date_end.strftime('%d.%m.%Y')}",
+        # fontsize=26, fontweight='bold')
     plt.hist(data_raw, bins=50, alpha=0.5, label="raw", density=True, color='b')
     plt.hist(data_quantiles, bins=10, alpha=0.5, label="quantiles", density=True, color='r')
     plt.legend(loc='upper right')
@@ -121,7 +121,7 @@ def plot_difference_1d_synthetic(files_path_prefix: str,
     #              f'\n RMSE ML = {rmse_Kor: .2f}',
     #              fontsize=20, fontweight='bold')
     print(f' {coeff_type} point ({point[0]}, {point[1]}) \n RMSE Pointwise = {rmse_Bel:.2f} \n RMSE ML = {rmse_Kor: .2f} \n')
-    fig.suptitle(f'{str.lower(coeff_type)}[{point[0]}, {point[1]}]', fontsize=30, fontweight='bold')
+    # fig.suptitle(f'{str.lower(coeff_type)}[{point[0]}, {point[1]}]', fontsize=30, fontweight='bold')
 
     plt.xlabel('Time', fontsize=26)
     plt.ylabel('Value', fontsize=26)
@@ -167,8 +167,8 @@ def plot_difference_1d(files_path_prefix: str,
     date_start = datetime.datetime(1979, 1, 1, 0, 0) + datetime.timedelta(days=time_start + start_index)
     date_end = datetime.datetime(1979, 1, 1, 0, 0) + datetime.timedelta(days=time_end + start_index)
     fig, axs = plt.subplots(1, 1, figsize=(20, 10))
-    fig.suptitle(f'{coeff_type} coeff at point ({point[0]}, {point[1]}), n_components = {n_components}'
-                 f'\n {date_start.strftime("%Y-%m-%d")} - {date_end.strftime("%Y-%m-%d")}')
+    # fig.suptitle(f'{coeff_type} coeff at point ({point[0]}, {point[1]}), n_components = {n_components}'
+                 # f'\n {date_start.strftime("%Y-%m-%d")} - {date_end.strftime("%Y-%m-%d")}')
     axs.xaxis.set_minor_locator(mdates.MonthLocator())
     axs.xaxis.set_major_formatter(mdates.ConciseDateFormatter(axs.xaxis.get_major_locator()))
 

@@ -87,7 +87,7 @@ def _render(rows, path, kind, language, window, *, dpi, equations=True, title=No
             try:
                 for ax,(record,j,label,units,color) in zip(axes[:,0],rows):
                     _plot_series(ax,record,j,label,units,kind,language,window,color=color,equations=equations)
-                if title: fig.suptitle(title,fontsize=20,fontweight='bold')
+                # if title: fig.suptitle(title,fontsize=20,fontweight='bold')
                 fig.tight_layout()
                 path.parent.mkdir(parents=True,exist_ok=True)
                 fig.savefig(path,dpi=dpi,bbox_inches='tight',facecolor='white')

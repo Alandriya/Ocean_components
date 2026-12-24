@@ -132,7 +132,7 @@ def _plot_tracks(paths, path, group, *, ru, dpi, corrected):
         axes[-1].xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
         title = (f'Квантильная группа {group+1}: эволюция компонент (× — слабая поддержка)' if ru
                  else f'Quantile group {group+1}: component tracks (× — weak support)')
-        fig.suptitle(title)
+        # fig.suptitle(title)
         fig.savefig(path, dpi=dpi, bbox_inches='tight', pad_inches=.12)
     finally:
         plt.close(fig)
@@ -350,7 +350,7 @@ def _plot_distribution(
             ax.grid(True, alpha=0.25)
             ax.legend(fontsize=8, loc="best", framealpha=0.92)
 
-        fig.suptitle(f"{title}\n{subtitle}", fontsize=13)
+        # fig.suptitle(f"{title}\n{subtitle}", fontsize=13)
         output_png.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(output_png, dpi=dpi, bbox_inches="tight", pad_inches=0.12)
     finally:

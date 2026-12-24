@@ -86,7 +86,9 @@ def test_variable_titles(tmp_path, monkeypatch):
     monkeypatch.setattr(maps, 'save_figure', lambda fig, path, **kw: _capture(fig, path, records))
     for video in (False, True):
         maps.plot_variables(tmp_path, 2024, 2025, start=1, stop=2, video_frames=video)
-    assert all(rec[0] is None and not any(rec[1]) for rec in records[:2])
+    assert all(rec[0] is None and all(rec[1]) for rec in records[:2])
+    assert [r[3].name for r in records[:2]] == ["2024_00001_2d.png", "2024_00001_3d.png"]
+    assert [r[3].name for r in records[2:]] == ["frame_2024-2025_00001.png"] * 2
     assert all(rec[0] == '02.01.2024' and all(rec[1]) for rec in records[2:])
 
 

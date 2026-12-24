@@ -133,7 +133,7 @@ def plot_extreme(files_path_prefix: str,
             res = linregress(x, mean_lat)
             mean_lat -= res.slope * x
 
-            fig.suptitle(f'{coeff_type} coefficient extreme residuals', fontsize=20, fontweight='bold')
+            # fig.suptitle(f'{coeff_type} coefficient extreme residuals', fontsize=20, fontweight='bold')
             approx_string = f'A*sin({chr(969)}x + {chr(966)}) + c'
             axs[0].set_title(names[0], fontdict=font_names)
             res = fit_sin(x, max_sens)
@@ -179,7 +179,7 @@ def plot_extreme(files_path_prefix: str,
             axs[1].xaxis.set_major_formatter(mdates.ConciseDateFormatter(axs[1].xaxis.get_major_locator()))
             x = np.array(range(time_start, time_end - mean_days, mean_days))
             x = x[:len(max_sens)]
-            fig.suptitle(f'{coeff_type} coefficient extreme', fontsize=20, fontweight='bold')
+            # fig.suptitle(f'{coeff_type} coefficient extreme', fontsize=20, fontweight='bold')
 
             axs[0].set_title(names[0], fontdict=font_names)
             axs[0].plot(days, max_sens, c='r', alpha=0.75, label='max')
@@ -237,7 +237,7 @@ def plot_extreme(files_path_prefix: str,
             min_sens_fourier, min_lat_fourier = fit_fourier(x, x, min_sens, min_lat)
             mean_sens_fourier, mean_lat_fourier = fit_fourier(x, x, mean_sens, mean_lat)
 
-            fig.suptitle(f'{coeff_type} coefficient extreme residuals', fontsize=20, fontweight='bold')
+            # fig.suptitle(f'{coeff_type} coefficient extreme residuals', fontsize=20, fontweight='bold')
             axs[0].set_title(names[0], fontdict=font_names)
             axs[0].plot(days, max_sens, c='r', alpha=0.75, label='max')
             axs[0].plot(days, max_sens_fourier, '--', c='darkviolet', label=f'Fourier max, RMSE = {rmse(max_sens, max_sens_fourier):.1e}')
@@ -472,7 +472,7 @@ def plot_extreme_3d(files_path_prefix: str,
         res = linregress(x, mean_press)
         mean_press -= res.slope * x
 
-        fig.suptitle(f'{coeff_type} coefficient extreme residuals', fontsize=20, fontweight='bold')
+        # fig.suptitle(f'{coeff_type} coefficient extreme residuals', fontsize=20, fontweight='bold')
         approx_string = f'A*sin({chr(969)}x + {chr(966)}) + c'
         # -------------------------------------------------------
         axs[0].set_title('Flux', fontdict=font_names)
@@ -631,7 +631,7 @@ def plot_extreme_3d(files_path_prefix: str,
         max_sst_fourier, min_sst_fourier = fit_fourier(x, x, max_sst, min_sst)
         max_press_fourier, min_press_fourier = fit_fourier(x, x, max_press, min_press)
 
-        fig.suptitle(f'{coeff_type} coefficient extreme residuals', fontsize=20, fontweight='bold')
+        # fig.suptitle(f'{coeff_type} coefficient extreme residuals', fontsize=20, fontweight='bold')
         axs[0].set_title('Flux', fontdict=font_names)
         axs[0].plot(days, max_flux, c='r', alpha=0.75, label='max')
         axs[0].plot(days, max_flux_fourier, '--', c='darkviolet',
@@ -690,7 +690,7 @@ def plot_extreme_coeff_flux(files_path_prefix: str,
     sns.set_style("whitegrid")
 
     fig, axs = plt.subplots(2, 1, figsize=(15, 10))
-    fig.suptitle(f'{coeff_type}-flux dependence at extreme points \n window = {window} days', fontsize=20, fontweight='bold')
+    # fig.suptitle(f'{coeff_type}-flux dependence at extreme points \n window = {window} days', fontsize=20, fontweight='bold')
     axs[0].xaxis.set_minor_locator(mdates.MonthLocator())
     axs[1].xaxis.set_minor_locator(mdates.MonthLocator())
     axs[0].xaxis.set_major_formatter(mdates.ConciseDateFormatter(axs[0].xaxis.get_major_locator()))

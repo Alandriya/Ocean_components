@@ -212,8 +212,8 @@ def plot_estimate_a_flux(files_path_prefix: str,
     # plot_estimate_residuals(files_path_prefix, month, sens_residuals_fourier, lat_residuals_fourier, time_start, 'fourier')
 
     # plot everything
-    fig.suptitle(f'A-flux value dependence \n {date_start.strftime("%Y-%m-%d")} - {date_end.strftime("%Y-%m-%d")}',
-                 fontsize=25)
+    # fig.suptitle(f'A-flux value dependence \n {date_start.strftime("%Y-%m-%d")} - {date_end.strftime("%Y-%m-%d")}',
+                 # fontsize=25)
 
     axs[0].cla()
     axs[0].scatter(sens_x, sens_y, c='r')

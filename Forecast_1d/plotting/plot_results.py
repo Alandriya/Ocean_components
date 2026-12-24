@@ -164,11 +164,11 @@ def run(args):
                 mdates.ConciseDateFormatter(axes[-1].xaxis.get_major_locator())
             )
             axes[-1].set_xlabel("Forecast target date")
-            fig.suptitle(
-                f"{point_id} | {info['region']} | {args.model} | "
-                f"lead {horizon} day{'s' if horizon > 1 else ''} | {args.split}",
-                fontsize=13
-            )
+            # fig.suptitle(
+                # f"{point_id} | {info['region']} | {args.model} | "
+                # f"lead {horizon} day{'s' if horizon > 1 else ''} | {args.split}",
+                # fontsize=13
+            # )
             filename = output / f"{point_id}_{args.model}_h{horizon}_{args.split}.png"
             fig.savefig(filename, dpi=args.dpi)
             plt.close(fig)
