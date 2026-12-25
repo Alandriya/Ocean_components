@@ -75,9 +75,6 @@ BLUE_WHITE_RED = LinearSegmentedColormap.from_list(
 WHITE_RED = LinearSegmentedColormap.from_list(
     "white_red", ["#fff5f0", "#c1121f"], N=256
 )
-B_SIGNED = LinearSegmentedColormap.from_list(
-    "B_signed", ["#08306b", "#4292c6", "#ffffff", "#fb6a4a", "#67000d"], N=1025
-)
 INTEGER_COLORBAR_NAMES = {"A", "B", "B_with_reg"}
 RU_MONTHS_GENITIVE = [
     "января", "февраля", "марта", "апреля", "мая", "июня",
@@ -164,7 +161,7 @@ def _pressure_norm(data):
 
 
 def _mean_year_norm(data, name, day_indices):
-    """Use exact finite extrema of the displayed climatological dates."""
+    """Use shared extrema for the displayed dates, with fixed limits for B and C."""
     if name == "C":
         return mcolors.TwoSlopeNorm(vmin=-1.0, vcenter=0.0, vmax=1.0)
     lo, hi = np.inf, -np.inf
@@ -174,46 +171,20 @@ def _mean_year_norm(data, name, day_indices):
         if finite.size:
             lo = min(lo, float(finite.min()))
             hi = max(hi, float(finite.max()))
-    if not np.isfinite(lo):
-        return _data_norm(np.array([lo, hi]), name)
-    if lo == hi:
-        if name not in POSITIVE_RED_NAMES:
-            return _data_norm(np.array([lo, hi]), name)
-        # Keep a finite, non-singular scale for constant diffusion fields.
-        if lo == 0:
-            hi = 1.0
-        else:
-            delta = 0.01 * abs(lo)
-            lo, hi = lo - delta, hi + delta
     if name in POSITIVE_RED_NAMES:
-        # Keep the exact common extrema. A signed range needs separate color
-        # contrast on either side of zero, rather than a red midpoint at zero.
-        if lo < 0 < hi:
-            norm, _, _ = _coefficient_a_signed_scale(lo, hi, 0.5, 0.5)
-            return norm
-        if lo >= 0:
-            return mcolors.PowerNorm(gamma=0.5, vmin=lo, vmax=hi)
-        # Negative-only cross terms: apply the same power to their magnitude,
-        # without expanding the common physical limits to include zero.
-        def forward(x):
-            """Transform negative physical values monotonically."""
-            return -np.sqrt(np.maximum(-np.asarray(x, dtype=float), 0.0))
-
-        def inverse(y):
-            """Invert the negative square-root transform."""
-            return -np.square(np.asarray(y, dtype=float))
-
-        return mcolors.FuncNorm((forward, inverse), vmin=lo, vmax=hi, clip=True)
+        # Keep a nonnegative display scale for B and B_with_reg. Values below
+        # zero are rendered as zero without modifying the source arrays.
+        # All six maps and comparable channels retain one common maximum.
+        vmax = hi if np.isfinite(hi) and hi > 0 else 1.0
+        return mcolors.PowerNorm(gamma=0.5, vmin=0.0, vmax=vmax, clip=True)
+    if not np.isfinite(lo) or lo == hi:
+        return _data_norm(np.array([lo, hi]), name)
     return _data_norm(None, name, vmin=lo, vmax=hi)
 
 
 def _mean_year_cmap(name, norm):
-    """Match the diffusion palette to the actual sign range of its common norm."""
+    """Use the sequential red palette for the nonnegative diffusion scale."""
     if name in POSITIVE_RED_NAMES:
-        if norm.vmin < 0 < norm.vmax:
-            return B_SIGNED
-        if norm.vmax <= 0:
-            return "Blues_r"
         return "Reds"
     return _map_cmap(name)
 

@@ -57,8 +57,8 @@ def test_pressure_contrast_and_publication_names(tmp_path, monkeypatch):
 @pytest.mark.parametrize("name,category,pair,expected", [
     ("A", "Coefficients", ("sensible", "latent"), [(-12., 22.), (-12., 22.)]),
     ("A", "Coefficients", ("Flux", "Pressure"), [(-12., 5.), (2., 22.)]),
-    ("B", "Coefficients", ("sensible", "latent"), [(-12., 22.), (-12., 22.)]),
-    ("B_with_reg", "Coefficients", ("sensible", "latent"), [(-12., 22.), (-12., 22.)]),
+    ("B", "Coefficients", ("sensible", "latent"), [(0., 22.), (0., 22.)]),
+    ("B_with_reg", "Coefficients", ("sensible", "latent"), [(0., 22.), (0., 22.)]),
     ("C", "Derived", ("Flux", "Pressure"), [(-1., 1.), (-1., 1.)]),
 ])
 @pytest.mark.parametrize("video", [False, True])
@@ -89,7 +89,9 @@ def test_shared_mean_year_limits(tmp_path, monkeypatch, name, category, pair, ex
             expected_ticks = np.unique(np.clip(np.round(desired), np.ceil(norm.vmin), np.floor(norm.vmax)))
             np.testing.assert_array_equal(ticks, expected_ticks)
         if name in {"B", "B_with_reg"}:
-            assert axes[0].images[0].cmap.name == "B_signed"
+            assert axes[0].images[0].cmap.name == "Reds"
+            assert norm.vmin == 0.
+            assert np.all(ticks >= 0.)
         for ax in axes:
             assert ax.images[0].norm is norm
             np.testing.assert_array_equal(ax.images[0].colorbar.get_ticks(), ticks)
@@ -114,7 +116,7 @@ def test_mixed_unit_diffusion_cross_channels_share_scale():
     """Both off-diagonal components have the same product units."""
     data = np.array([[[[1., 2.]], [[10., 20.]], [[-8., 4.]], [[-3., 9.]]]])
     norms = maps._mean_year_norms(data, "B", (0,), ("Flux", "Pressure"))
-    assert [(n.vmin, n.vmax) for n in norms] == [(1., 2.), (10., 20.), (-8., 9.), (-8., 9.)]
+    assert [(n.vmin, n.vmax) for n in norms] == [(0., 2.), (0., 20.), (0., 9.), (0., 9.)]
     assert norms[2] is norms[3]
 
 
@@ -132,36 +134,34 @@ def test_main_plotter_selected_date(monkeypatch):
 
 
 @pytest.mark.parametrize("name", ["B", "B_with_reg"])
-def test_mean_year_diffusion_signed_contrast(name):
-    """Negative cross terms cannot color small positive B values deep red."""
+def test_mean_year_diffusion_nonnegative_scale(name):
+    """Use a shared nonnegative scale and keep the original arrays unchanged."""
     data = np.array([[[[3., 60.]], [[4., 90.]], [[-90., 8.]], [[-40., 15.]]]])
+    before = data.copy()
     norms = maps._mean_year_norms(data, name, (0,), ("sensible", "latent"))
     assert all(norm is norms[0] for norm in norms)
     norm = norms[0]
-    assert (norm.vmin, norm.vmax) == (-90., 90.)
-    cmap = maps._mean_year_cmap(name, norm)
-    np.testing.assert_allclose(cmap(norm(0.))[:3], (1., 1., 1.), atol=0.005)
-    low, high = np.array(cmap(norm(np.array([3., 60.]))))[:, :3]
-    assert min(low) > 0.6
-    assert np.linalg.norm(low - high) > 0.5
-    assert np.all(np.diff(norm(np.linspace(-90., 90., 101))) > 0)
-    np.testing.assert_allclose(norm.inverse(norm(np.array([-90., -9., 0., 3., 90.]))),
-                               [-90., -9., 0., 3., 90.], atol=1e-10)
+    assert (norm.vmin, norm.vmax) == (0., 90.)
+    assert norm.gamma == 0.5
+    assert maps._mean_year_cmap(name, norm) == "Reds"
+    np.testing.assert_array_equal(norm(np.array([-90., -9., 0.])), np.zeros(3))
+    assert np.all(np.diff(norm(np.linspace(0., 90., 101))) > 0)
+    np.testing.assert_allclose(norm.inverse(norm(np.array([0., 3., 90.]))), [0., 3., 90.], atol=1e-10)
+    np.testing.assert_array_equal(data, before)
 
 
-@pytest.mark.parametrize("bounds,cmap_name", [
-    ((3., 61.), "Reds"),
-    ((-61., -3.), "Blues_r"),
-    ((-2., -2.), "Blues_r"),
-    ((0., 0.), "Reds"),
+@pytest.mark.parametrize("bounds,maximum", [
+    ((3., 61.), 61.),
+    ((-61., -3.), 1.),
+    ((-2., -2.), 1.),
+    ((0., 0.), 1.),
+    ((8., 8.), 8.),
 ])
-def test_one_signed_diffusion_scales(bounds, cmap_name):
-    """One-signed and constant diffusion fields retain a valid matching palette."""
+def test_one_signed_diffusion_scales(bounds, maximum):
+    """All-positive, all-negative and constant maps have a finite nonnegative scale."""
     norm = maps._mean_year_norm(np.array([[bounds[0], bounds[1]]]), "B", (0,))
-    assert norm.vmin <= bounds[0] <= bounds[1] <= norm.vmax
-    if bounds[0] < bounds[1]:
-        assert (norm.vmin, norm.vmax) == bounds
-    assert maps._mean_year_cmap("B", norm) == cmap_name
+    assert (norm.vmin, norm.vmax) == (0., maximum)
+    assert maps._mean_year_cmap("B", norm) == "Reds"
     np.testing.assert_allclose(norm(norm.inverse(np.linspace(0., 1., 7))),
                                np.linspace(0., 1., 7), atol=1e-10)
 

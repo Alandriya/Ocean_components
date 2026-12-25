@@ -67,7 +67,7 @@ def main():
     # names = ("Flux", "Pressure")
 
     method = "sp"
-    coefficient = "FS"
+    coefficient = "B"
     # --------------------------------------------------------------------------
     # STATIONARY SPATIAL: render cached anomalies, PDF quintiles, classes.
     # task = "stationary_spatial"   # all three plot types
@@ -104,10 +104,10 @@ def main():
     task = "mean_year"
     # mean_year_source = "Variables"
     # mean_year_name = "Pressure"
-    # mean_year_source = "Coefficients"  # 2D A/B/B_with_reg
-    mean_year_source = "Derived"  # C/F/FS
+    mean_year_source = "Coefficients"  # 2D A/B/B_with_reg
+    # mean_year_source = "Derived"  # C/F/FS
     # mean_year_source = "Coefficients_1d"
-    mean_year_name = "FS"
+    mean_year_name = "B"
     mean_year_variable = "Pressure"
     mean_year_bins_1d = 144
     # Coefficients_1d uses shared method; Coefficients/Derived use names, method, n_bins_2d below.
