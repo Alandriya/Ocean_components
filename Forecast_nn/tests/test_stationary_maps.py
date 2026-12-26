@@ -6,11 +6,13 @@ import numpy as np
 
 from Forecast_nn.stationary_map_models import stationary_generator, fit_stationary, stationary_forecasts
 from Forecast_nn.stationary_maps import MapSource, fit_predict_ridge, tile_forecasts, run, parser
+from Forecast_nn.source_paths import experiment_path, experiment_plot_path
 from Forecast_1d.models.baselines import fit_seasonal, forecast_seasonal, input_mean
 from Forecast_1d.models.ridge_var import fit_ridge, forecast_ridge
 
 
 def synthetic(n=850,p=6):
+    """Generate seasonal, correlated two-channel synthetic pixel histories."""
     rng = np.random.default_rng(42)
     z = np.zeros((n,p,2))
     for t in range(1,n):
@@ -19,7 +21,21 @@ def synthetic(n=850,p=6):
 
 
 class TestStationaryMaps(unittest.TestCase):
+    """Regression checks for stationary-map estimation, evaluation and plotting."""
+    def test_experiment_paths(self):
+        """Verify that results and figures resolve under the configured data root."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            expected = root/"Forecast"/"experiments"/"stationary_3d_val"
+            self.assertEqual(experiment_path(root,"stationary_3d_val"),expected)
+            self.assertEqual(experiment_path(root,"Forecast/experiments/stationary_3d_val"),expected)
+            self.assertEqual(experiment_path(root,expected),expected)
+            self.assertEqual(experiment_plot_path(root,expected,"val"),
+                             root/"Plots"/"Forecast"/"experiments"/"stationary_3d_val"/"val")
+            self.assertEqual(experiment_path(root,root/"absolute"),root/"absolute")
+
     def test_exact_ou_stationary_solution_and_semigroup(self):
+        """Compare numerical stationary mass and forecasts with an exact OU process."""
         grid = np.linspace(-6,6,121)
         a = -.2*grid
         d = np.full_like(grid,.4)
@@ -35,6 +51,7 @@ class TestStationaryMaps(unittest.TestCase):
         np.testing.assert_allclose(pred[40:81],np.exp(-.2)*grid[40:81], atol=.005)
 
     def test_fitted_density_and_support(self):
+        """Verify invariant mass, transition probabilities and finite tail forecasts."""
         z = synthetic()/40
         model = fit_stationary(z[:,:,0],6)
         np.testing.assert_allclose(model.pi@model.transition,model.pi,atol=1e-9)
@@ -47,6 +64,7 @@ class TestStationaryMaps(unittest.TestCase):
             self.assertTrue(np.isfinite(value).all())
 
     def test_1d_baseline_parity_and_no_future_coefficients(self):
+        """Check parity with point baselines and independence from held-out values."""
         z = synthetic()
         dates = np.datetime64("2000-01-01")+np.arange(len(z))
         train_end = 730
@@ -68,6 +86,7 @@ class TestStationaryMaps(unittest.TestCase):
         np.testing.assert_array_equal(phi,phi2)
 
     def test_run_native_maps_and_saved_samples(self):
+        """Check the complete synthetic workflow, saved maps, metrics and plots."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dest = root/"DATA"/"Fluxes"
@@ -91,10 +110,12 @@ class TestStationaryMaps(unittest.TestCase):
             b[789:] = np.nan
             np.save(coef/"A_1979-2026_sp.npy",a)
             np.save(coef/"B_1979-2026_sp.npy",b)
-            args = parser().parse_args(["--root",str(root),"--output",str(root/"out"),"--coefficient-method","sp",
+            args = parser().parse_args(["--root",str(root),"--output","out","--coefficient-method","sp",
                 "--val-days","30","--test-days","30","--horizon","3","--downsample","1",
                 "--tile-size","2","--ridge-lags","4","--bootstrap-reps","5","--save-all-maps"])
             report = run(args,native_shape=(3,4))
+            self.assertEqual(args.output, root.resolve()/"Forecast"/"experiments"/"out")
+            self.assertFalse((root/"out").exists())
             self.assertEqual(report["wet_pixels"],11)
             self.assertIn("sp_fp_semigroup",report["methods"])
             for split in ("val","test"):
@@ -114,10 +135,11 @@ class TestStationaryMaps(unittest.TestCase):
             self.assertTrue((args.output/"report.json").is_file())
             from importlib.util import find_spec
             if find_spec("matplotlib"):
-                from Forecast_nn.plotting.stationary_maps import render
-                render(args.output,"val",2,["seasonal_ar1","sp_fp_semigroup"])
+                from Plotting.plot_forecasts import plot_stationary_forecasts
+                plot_stationary_forecasts("out","val",2,["seasonal_ar1","sp_fp_semigroup"],data_root=root)
+                self.assertFalse((args.output/"val"/"plots").exists())
                 for name in ("rmse_by_lead.png","skill_maps_day2.png","forecast_maps_sample0_day2.png"):
-                    self.assertGreater((args.output/"val"/"plots"/name).stat().st_size,0)
+                    self.assertGreater((root/"Plots"/"Forecast"/"experiments"/"out"/"val"/name).stat().st_size,0)
 
 
 if __name__ == "__main__":

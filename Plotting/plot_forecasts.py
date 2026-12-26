@@ -1,18 +1,20 @@
-"""Visualize and compare legacy probabilistic forecasts."""
+"""Visualize probabilistic forecasts and stationary-map comparisons."""
 
+import argparse
+import csv
 import datetime
-import math
 import os
+from pathlib import Path
 
-import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
-import tqdm
-import seaborn as sns
-from matplotlib import pyplot as plt
+from matplotlib.colors import TwoSlopeNorm
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 from Plotting.video import get_continuous_cmap
+from Plotting.language import get_plot_language, set_plot_language
+from Forecast_nn.source_paths import experiment_path, experiment_plot_path
+from project_paths import DATA_ROOT
 
 def plot_probabilistic_forecast_compare(files_path_prefix: str,
                                 actual_array: np.ndarray,
@@ -173,3 +175,117 @@ def plot_probabilistic_forecast(files_path_prefix: str,
     # fig.tight_layout()
     fig.savefig(files_path_prefix + f'videos/Forecast/Probabilistic/{flux_type}_{time_start}-{time_end}_interval.png')
     return
+
+
+def plot_stationary_forecasts(root, split="val", lead=3, methods=None,
+                              sample_index=0, *, data_root=DATA_ROOT):
+    """Render cached forecast metrics and maps for both flux channels.
+
+    An experiment name is resolved below DATA_ROOT/Forecast/experiments.
+    Figures are saved separately below DATA_ROOT/Plots/Forecast/experiments.
+    No coefficient estimation or forecasting is performed.
+    """
+
+    root = experiment_path(data_root, root)
+    out = experiment_plot_path(data_root, root, split)
+    print(f"[results] {root}",flush=True)
+    with (root/"metrics.csv").open(newline="",encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    with np.load(root/split/"rmse_maps.npz",allow_pickle=False) as z:
+        names = list(z["methods"])
+        rmse = z["rmse"]
+        mask = z["mask"]
+    if not 1 <= lead <= rmse.shape[1]:
+        raise ValueError(f"--lead must be in [1,{rmse.shape[1]}]")
+    methods = methods or ["seasonal_ar1","ridge_var","fp_relaxation","fp_semigroup",
+                         "sp_fp_semigroup","np_fp_semigroup"]
+    methods = [m for m in methods if m in names]
+    if not methods:
+        raise ValueError("No requested methods are available")
+    out.mkdir(parents=True,exist_ok=True)
+    russian = get_plot_language() == "ru"
+    label = (("Явный тепловой поток", "Скрытый тепловой поток") if russian
+             else ("Sensible heat flux", "Latent heat flux"))
+    lead_label = "Сутки прогноза" if russian else "Forecast day"
+    units = "Вт/м²" if russian else "W/m²"
+    skill_label = ("Снижение RMSE относительно SAR, %" if russian
+                   else "RMSE reduction relative to SAR, %")
+    channel = ("sensible","latent")
+    cmap = plt.get_cmap("RdBu").copy()
+    cmap.set_bad("#e0e0e0")
+    fig,ax = plt.subplots(1,2,figsize=(11,4.4),constrained_layout=True)
+    for c in range(2):
+        for method in methods:
+            select = sorted((r for r in rows if r["split"]==split and r["method"]==method
+                             and r["channel"]==channel[c] and r["horizon"]!="all"),
+                            key=lambda r:int(r["horizon"]))
+            ax[c].plot([int(r["horizon"]) for r in select],
+                       [float(r["rmse"]) for r in select],marker="o",ms=3,label=method)
+        ax[c].set(title=label[c],xlabel=lead_label,ylabel=f"RMSE, {units}")
+        ax[c].grid(alpha=.25)
+    ax[1].legend(fontsize=8,loc="best")
+    fig.savefig(out/"rmse_by_lead.png",dpi=160)
+    plt.close(fig)
+
+    base = rmse[names.index("seasonal_ar1"),lead-1]
+    chosen = [m for m in methods if m!="seasonal_ar1"]
+    if chosen:
+        skill = []
+        for method in chosen:
+            p = rmse[names.index(method),lead-1]
+            skill.append(100*np.divide(base-p,base,out=np.full_like(base,np.nan),where=base>0))
+        values = np.asarray(skill)
+        good = np.abs(values[np.isfinite(values)])
+        vmax = max(5.,float(np.percentile(good,98))) if good.size else 5.
+        fig,ax = plt.subplots(len(chosen),2,figsize=(10,3.8*len(chosen)),
+                              squeeze=False,constrained_layout=True)
+        for j,method in enumerate(chosen):
+            for c in range(2):
+                im = ax[j,c].imshow(np.where(mask,values[j,c],np.nan),cmap=cmap,
+                                    norm=TwoSlopeNorm(vmin=-vmax,vcenter=0,vmax=vmax))
+                ax[j,c].set_title(f"{method} | {label[c]}",fontsize=10)
+                ax[j,c].set_axis_off()
+        fig.colorbar(im,ax=ax.ravel().tolist(),label=skill_label,shrink=.8,extend="both")
+        fig.suptitle(f"{lead}-е сутки, {split}" if russian else f"Day {lead}, {split}")
+        fig.savefig(out/f"skill_maps_day{lead}.png",dpi=150)
+        plt.close(fig)
+
+    with np.load(root/split/"forecast_samples.npz",allow_pickle=False) as z:
+        truth = z["truth"][sample_index,lead-1]
+        fields = [truth]+[z[m][sample_index,lead-1] for m in methods]
+        fig,ax = plt.subplots(len(fields),2,figsize=(10,3.8*len(fields)),
+                              squeeze=False,constrained_layout=True)
+        for c in range(2):
+            v = np.concatenate([f[c][mask] for f in fields])
+            lim = max(1.,float(np.max(np.abs(v))))
+            for j,(method,field) in enumerate(zip(["ERA5",*methods],fields)):
+                im = ax[j,c].imshow(np.where(mask,field[c],np.nan),cmap=cmap,vmin=-lim,vmax=lim)
+                ax[j,c].set_title(f"{method} | {label[c]}",fontsize=10)
+                ax[j,c].set_axis_off()
+            fig.colorbar(im,ax=ax[:,c].tolist(),label=units,shrink=.7)
+        fig.suptitle(f"Пример прогноза, {lead}-е сутки" if russian else f"Forecast example, day {lead}")
+        fig.savefig(out/f"forecast_maps_sample{sample_index}_day{lead}.png",dpi=150)
+        plt.close(fig)
+    print(f"[plots] {out}")
+    return out
+
+
+def main():
+    """Parse plotting options and render stationary-map experiment figures."""
+    p = argparse.ArgumentParser(description="Plot cached stationary-map forecasts")
+    p.add_argument("--root",type=Path,default=DATA_ROOT,help="Data root (default: project_paths.DATA_ROOT)")
+    p.add_argument("--results",type=Path,required=True,help="Experiment name under DATA_ROOT/Forecast/experiments (or absolute path)")
+    p.add_argument("--split",choices=("val","test"),default="val")
+    p.add_argument("--lead",type=int,default=1)
+    p.add_argument("--methods",nargs="+",default=None)
+    p.add_argument("--sample-index",type=int,default=0)
+    p.add_argument("--language",choices=("en","ru"),default=None)
+    a = p.parse_args()
+    if a.language is not None:
+        set_plot_language(a.language)
+    plt.switch_backend("Agg")
+    plot_stationary_forecasts(a.results,a.split,a.lead,a.methods,a.sample_index,data_root=a.root)
+
+
+if __name__ == "__main__":
+    main()

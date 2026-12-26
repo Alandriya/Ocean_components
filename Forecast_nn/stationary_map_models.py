@@ -15,6 +15,7 @@ from scipy.special import exprel
 
 @dataclass
 class StationaryModel:
+    """Store fitted moments, stationary mass, and transition operators."""
     grid: np.ndarray
     drift: np.ndarray
     diffusion: np.ndarray
@@ -55,6 +56,7 @@ def stationary_generator(grid, drift, diffusion):
     # B(s)=1/exprel(s), B(-s)/B(s)=exp(s). Use stable limiting cases.
     ratio = np.diff(logp)
     def bernoulli(s):
+        """Evaluate the Bernoulli function used by exponential edge fitting."""
         return 1. / exprel(s)
     face_d = 2 * diffusion[:-1] * diffusion[1:] / (diffusion[:-1] + diffusion[1:])
     rate = face_d / (2 * dx**2)

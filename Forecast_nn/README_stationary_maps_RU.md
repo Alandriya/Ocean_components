@@ -2,8 +2,7 @@
 
 Первый эксперимент для главы 3. Скрипт работает на CPU с NumPy/SciPy и
 суточными картами обоих потоков. Новые данные не требуются. Код рассчитан на
-структуру Ocean_components (коммит 32b96ce), добавляет новые файлы, старые
-модули не меняет. Это отдельный вычислительный эксперимент, сопоставимый с
+структуру Ocean_components. Код расчёта моделей не меняется при обновлении путей. Это отдельный вычислительный эксперимент, сопоставимый с
 Forecast_nn.test при одинаковом периоде, маске, масштабе сетки, числе
 прогнозных суток и stride=1. Он не переобучает существующие нейронные модели.
 
@@ -11,18 +10,22 @@ Forecast_nn.test при одинаковом периоде, маске, мас�
 
 Распаковать архив в корень Ocean_components. Убедиться, что DATA_ROOT в
 project_paths.py указывает на каталог с данными, или передавать --root.
-В командах ниже D:/OceanFull заменяется на фактический путь к данным.
+Пути к данным берутся из DATA_ROOT. Относительное значение --output и
+--results обозначает имя эксперимента в DATA_ROOT/Forecast/experiments.
+Графики сохраняются отдельно в DATA_ROOT/Plots/Forecast/experiments/<имя>/val
+или test. При необходимости --root переопределяет DATA_ROOT для обоих скриптов.
+Явные абсолютные пути в --output и --results также поддерживаются.
 
 Проверка форматов и границ дат без вычислений и записи результатов:
 
 ```bash
-python -m Forecast_nn.stationary_maps --root D:/OceanFull --horizon 3 --coefficient-method sp --split val --output D:/OceanFull/Forecast/Results/stationary_maps_3d_val --dry-run
+python -m Forecast_nn.stationary_maps --horizon 3 --coefficient-method sp --split val --output stationary_maps_3d_val --dry-run
 ```
 
 Первый расчёт (рекомендую начинать с validation):
 
 ```bash
-python -m Forecast_nn.stationary_maps --root D:/OceanFull --horizon 3 --coefficient-method sp --split val --output D:/OceanFull/Forecast/Results/stationary_maps_3d_val
+python -m Forecast_nn.stationary_maps --horizon 3 --coefficient-method sp --split val --output stationary_maps_3d_val
 ```
 
 По умолчанию downsample=2, соответствует текущему стандарту Forecast_nn.
@@ -37,13 +40,13 @@ python -m Forecast_nn.stationary_maps --root D:/OceanFull --horizon 3 --coeffici
 После анализа validation зафиксировать конфигурацию и провести test:
 
 ```bash
-python -m Forecast_nn.stationary_maps --root D:/OceanFull --horizon 3 --coefficient-method sp --split test --output D:/OceanFull/Forecast/Results/stationary_maps_3d_test
+python -m Forecast_nn.stationary_maps --horizon 3 --coefficient-method sp --split test --output stationary_maps_3d_test
 ```
 
 Для сравнения с 14-суточными одномерными прогнозами:
 
 ```bash
-python -m Forecast_nn.stationary_maps --root D:/OceanFull --horizon 14 --downsample 1 --coefficient-method sp --ridge-lags 60 --split val --output D:/OceanFull/Forecast/Results/stationary_maps_14d_val
+python -m Forecast_nn.stationary_maps --horizon 14 --downsample 1 --coefficient-method sp --ridge-lags 60 --split val --output stationary_maps_14d_val
 ```
 
 60 лагов Ridge/VAR соответствуют умолчанию одномерной реализации для
@@ -56,7 +59,7 @@ Forecast_nn.test с другой длиной истории для historical_m
 ежедневные выпуски, а не расстояние между наблюдениями внутри ряда.
 
 Для данных на кластере используйте --root /home/aosipova/OceanFull и
-соответствующий --output. Каждый запуск должен иметь новый каталог вывода.
+имя эксперимента в --output. Каждый запуск должен иметь новый каталог вывода.
 
 ## Файлы
 
@@ -184,15 +187,20 @@ a_z = (A - [m(t+1)-m(t)])/s; D_z = diag(BB^T)/s².
 (требуется matplotlib, PyTorch не нужен):
 
 ```bash
-python -m Forecast_nn.plotting.stationary_maps --results D:/OceanFull/Forecast/Results/stationary_maps_3d_val --split val --lead 3 --methods seasonal_ar1 fp_relaxation fp_semigroup sp_fp_semigroup
+python -m Plotting.plot_forecasts --results stationary_maps_3d_val --split val --lead 3 --methods seasonal_ar1 fp_relaxation fp_semigroup sp_fp_semigroup
 ```
 
-Также можно использовать стандартный построитель проекта
-(для latent заменить --channel 0 на 1):
+Графики сохраняются в Plots/Forecast/experiments/stationary_maps_3d_val/val внутри DATA_ROOT.
+Параметр --language ru переключает подписи на русский язык; по умолчанию
+действует общая настройка Plotting.language.
 
-```bash
-python -m Forecast_nn.plotting.forecast_comparison --input D:/OceanFull/Forecast/Results/stationary_maps_3d_val/val/forecast_samples.npz --method sp_fp_semigroup --channel 0
-```
+Этот же режим доступен через main_plotter.py: выбрать task = "stationary_forecasts"
+и указать forecast_experiment, forecast_split, forecast_lead и forecast_sample_index.
+Расчёт моделей заново не запускается.
+
+После установки обновления старые файлы Forecast_nn/plotting/stationary_maps.py
+и Forecast_nn/stationary_paths.py больше не нужны. Их функции перенесены
+в Plotting/plot_forecasts.py и Forecast_nn/source_paths.py соответственно.
 
 --save-all-maps дополнительно сохраняет все полные карты каждый день в
 all_maps/*.npy ([origin,lead,channel,y,x]); по умолчанию отключено, потому

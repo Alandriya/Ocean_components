@@ -239,6 +239,15 @@ def main():
     overlay_stationary_file = None
     overlay_dpi = 300
 
+    # --------------------------------------------------------------------------
+    # STATIONARY FORECASTS: render existing experiment maps and metrics.
+    # task = "stationary_forecasts"
+    forecast_experiment = "stationary_3d_val"
+    forecast_split = "val"
+    forecast_lead = 3
+    forecast_sample_index = 0
+    forecast_methods = None  # None selects the available default models.
+
     # ==========================================================================
     # SHARED SETTINGS: select both years explicitly, without implicit overrides.
     if samples_per_day == 24:
@@ -263,6 +272,13 @@ def main():
             isoline_levels=spatial_isoline_levels,
             second_anomaly_files=spatial_second_anomaly_files,
             figures=chosen, monochrome=monochrome, video_frames=video_frames,
+        )
+    if task == "stationary_forecasts":
+        from Plotting.plot_forecasts import plot_stationary_forecasts
+        return plot_stationary_forecasts(
+            forecast_experiment, split=forecast_split, lead=forecast_lead,
+            methods=forecast_methods, sample_index=forecast_sample_index,
+            data_root=files_path_prefix,
         )
     if task == "variables":
         # The saved daily 1979-2026 period label is nominal; actual data length

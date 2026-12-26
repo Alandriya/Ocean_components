@@ -12,7 +12,8 @@ import numpy as np
 
 from project_paths import DATA_ROOT
 from Forecast_1d.models.baselines import calendar_index, fit_seasonal
-from Forecast_nn.source_paths import data_paths, BASE_DATE, GRID_SHAPE, joint_sde_source
+from Forecast_nn.source_paths import (data_paths, BASE_DATE, GRID_SHAPE,
+                                      joint_sde_source, experiment_path)
 from Forecast_nn.splits import resolve_splits
 from Forecast_nn.stationary_map_models import fit_stationary, stationary_forecasts
 
@@ -25,6 +26,7 @@ METHODS = ("persistence", "input_mean", "training_mean", "seasonal_climatology",
 class MapSource:
     """Read spatial tiles from daily NPY memory maps without requiring PyTorch."""
     def __init__(self, path, native_shape=GRID_SHAPE):
+        """Open a daily field read-only and determine its time and spatial axes."""
         self.path = Path(path)
         self.arr = np.load(self.path, mmap_mode="r", allow_pickle=False)
         self.shape = native_shape
@@ -43,6 +45,7 @@ class MapSource:
             raise ValueError(f"Unsupported map shape {a.shape}: {path}")
 
     def read(self, yy, xx, end):
+        """Return selected ocean pixels for days [0, end) as [time, pixel]."""
         flat = yy*self.shape[1]+xx
         if self.layout == "st":
             a = self.a[flat,:end].T
@@ -56,6 +59,7 @@ class MapSource:
 class CoefficientSource:
     """Canonical assembled joint A/B [T,2/4,H,W]; row 0 is day 0 -> 1."""
     def __init__(self, a_path, b_path, native_shape, train_end, total_length):
+        """Open aligned assembled coefficient maps and validate training coverage."""
         self.a_path, self.b_path = Path(a_path), Path(b_path)
         self.a = np.load(self.a_path,mmap_mode="r",allow_pickle=False)
         self.b = np.load(self.b_path,mmap_mode="r",allow_pickle=False)
@@ -67,6 +71,7 @@ class CoefficientSource:
         self.train_end = train_end
 
     def read(self, yy, xx):
+        """Read training drift and marginal diffusion variance for selected pixels."""
         # Only rows 0..train_end-2: neither validation nor test coefficients.
         a = np.asarray(self.a[:self.train_end-1,:,yy,xx],dtype=float).transpose(0,2,1)
         b = np.asarray(self.b[:self.train_end-1,:,yy,xx],dtype=float).transpose(0,2,1)
@@ -76,6 +81,7 @@ class CoefficientSource:
 
 
 def fit_raw_ar1(train):
+    """Fit independent AR(1) intercepts and slopes by ordinary least squares."""
     x, y = train[:-1], train[1:]
     mx, my = x.mean(axis=0), y.mean(axis=0)
     xc = x-mx
@@ -101,6 +107,7 @@ def fit_predict_ridge(series, train_end, origins, lags, horizon, alpha=.01):
         scale = np.where(scale < 1e-8, 1., scale)
         z = (raw-mean)/scale
         def windows(length):
+            """Create a time-window view of the current normalized pixel series."""
             return np.lib.stride_tricks.sliding_window_view(z, length, axis=0).transpose(0,2,1)
         x = windows(lags)[:n].reshape(n,-1)
         y = windows(horizon)[lags:lags+n].reshape(n,-1)
@@ -113,6 +120,7 @@ def fit_predict_ridge(series, train_end, origins, lags, horizon, alpha=.01):
 
 
 def tile_forecasts(series, dates, train_end, origins, args, coefficient_moments=None):
+    """Fit train-only models for a wet tile and forecast each evaluation origin."""
     h = args.horizon
     train = series[:train_end]
     day = calendar_index(dates)
@@ -207,6 +215,8 @@ def score_rows(sse, n_cells, methods, horizon, name, bootstrap_reps=300, block=3
 
 
 def run(args, native_shape=GRID_SHAPE):
+    """Evaluate every ocean tile and write matched forecasts and metrics."""
+    args.output = experiment_path(args.root, args.output)
     paths = data_paths(args.root, args.period)
     sources = [MapSource(paths[c],native_shape) for c in CHANNELS]
     if sources[0].length != sources[1].length:
@@ -256,6 +266,7 @@ def run(args, native_shape=GRID_SHAPE):
     if coeff_source is not None:
         print(f"[setup] {args.coefficient_method.upper()} A/B {coeff_source.a.shape}, {coeff_source.b.shape}; "
               f"training transitions only: [0,{splits.train_end-1})",flush=True)
+    print(f"[setup] output: {args.output}",flush=True)
     if args.dry_run:
         return None
     m, h = len(methods), args.horizon
@@ -388,12 +399,13 @@ def run(args, native_shape=GRID_SHAPE):
 
 
 def parser():
+    """Build the command-line parser for stationary-map experiments."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root",type=Path,default=DATA_ROOT)
     p.add_argument("--period",default="1979-2026")
     p.add_argument("--base-date",default=BASE_DATE)
     p.add_argument("--end-date")
-    p.add_argument("--output",type=Path,required=True,help="New results directory")
+    p.add_argument("--output",type=Path,required=True,help="Experiment name under DATA_ROOT/Forecast/experiments (or an explicit absolute path)")
     p.add_argument("--horizon",type=int,default=3)
     p.add_argument("--val-days",type=int,default=730)
     p.add_argument("--test-days",type=int,default=365)
@@ -421,6 +433,7 @@ def parser():
 
 
 def main():
+    """Validate CLI settings and run the stationary-map experiment."""
     args = parser().parse_args()
     if min(args.horizon,args.val_days,args.test_days,args.origin_step,args.downsample,
            args.tile_size,args.mean_days,args.ridge_lags,args.samples,args.bootstrap_block_days,

@@ -130,3 +130,37 @@ def joint_sde_source(root, *, names=('sensible', 'latent'), method='sp',
         'time_offset': 1,
         'b_layout': 'diagonal_first',
     }
+
+
+EXPERIMENTS = Path("Forecast") / "experiments"
+PLOTS = Path("Plots") / "Forecast" / "experiments"
+
+
+def experiment_path(data_root, value):
+    """Resolve an experiment name relative to DATA_ROOT/Forecast/experiments.
+
+    Also accept paths already prefixed with Forecast/experiments and explicit
+    absolute paths, for compatibility with existing commands.
+    """
+    path = Path(value)
+    if path.is_absolute():
+        return path.resolve()
+    if path.parts[:len(EXPERIMENTS.parts)] == EXPERIMENTS.parts:
+        path = path.relative_to(EXPERIMENTS)
+    base = (Path(data_root) / EXPERIMENTS).resolve()
+    resolved = (base / path).resolve()
+    if resolved == base or not resolved.is_relative_to(base):
+        raise ValueError(f"Expected an experiment name or an absolute path: {value}")
+    return resolved
+
+
+def experiment_plot_path(data_root, experiment, split):
+    """Keep plot directories separate from results and preserve nested names."""
+    root = Path(data_root).resolve()
+    base = root / EXPERIMENTS
+    experiment = Path(experiment).resolve()
+    if experiment.is_relative_to(base):
+        name = experiment.relative_to(base)
+    else:
+        name = Path(experiment.name)
+    return root / PLOTS / name / split
