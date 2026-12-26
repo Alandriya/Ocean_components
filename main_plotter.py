@@ -69,6 +69,13 @@ def main():
     method = "sp"
     coefficient = "B"
     # --------------------------------------------------------------------------
+    # NP/SP VALIDATION: render cached Monte Carlo and ERA5 comparison tables.
+    task = "coefficient_validation"
+    validation_plot_mode = "auto"  # auto / synthetic / era5 / both
+    validation_run_tag = "em10_v2"  # match main.py
+    validation_plot_dpi = 300
+
+    # --------------------------------------------------------------------------
     # STATIONARY SPATIAL: render cached anomalies, PDF quintiles, classes.
     # task = "stationary_spatial"   # all three plot types
     # task = "stationary_isolines"
@@ -101,7 +108,7 @@ def main():
 
     # --------------------------------------------------------------------------
     # MEAN YEAR: visualize the annual climatology of a selected variable.
-    task = "mean_year"
+    # task = "mean_year"
     # mean_year_source = "Variables"
     # mean_year_name = "Pressure"
     mean_year_source = "Coefficients"  # 2D A/B/B_with_reg
@@ -255,6 +262,12 @@ def main():
             raise ValueError("Hourly plotting supports variables, coefficient_frames and videos")
         end_year = hourly_end_year
 
+    if task == "coefficient_validation":
+        from Plotting.plot_compare import plot_coefficient_validation
+        return plot_coefficient_validation(
+            files_path_prefix, names, (start_year, end_year),
+            mode=validation_plot_mode, run_tag=validation_run_tag,
+            language=plot_language, dpi=validation_plot_dpi)
     if task in ("stationary_spatial", "stationary_isolines",
                 "stationary_regions", "stationary_classes"):
         chosen = {"stationary_isolines": ("isolines",),

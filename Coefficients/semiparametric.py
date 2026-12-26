@@ -71,13 +71,16 @@ def estimate_sp(grouped: GroupedTransition, n_components: int = 2,
 def estimate_sp_2d(grouped: GroupedTransition, n_components: int = 2,
                    min_group_size: int = 2, reg_covar: float = 1e-6,
                    n_init: int = 10, random_state: int = 42,
-                   remove_reg_covar: bool = True, dt: float = 1.0):
+                   remove_reg_covar: bool = True, dt: float = 1.0, *, group_callback=None):
     """Return (A,B,B_with_reg,diagnostics), with B channels [00,11,01,10].
 
     The mixture covariance is
         C = sum_k w_k [Sigma_k + (mu_k-mu)(mu_k-mu)^T].
     Full-covariance GMM contributes reg_covar*I. Subtract it when comparing
     with NP's empirical covariance (if remove_reg_covar is True).
+    group_callback : callable or None
+        Optional observer receiving (group, fitted GMM, mean, covariance,
+        corrected covariance) once per fitted group, before map assembly.
     """
     if grouped.dimension != 2:
         raise ValueError('estimate_sp_2d expects bivariate groups')
@@ -98,6 +101,8 @@ def estimate_sp_2d(grouped: GroupedTransition, n_components: int = 2,
         covariance = np.einsum('k,kij->ij', w, gm.covariances_)
         covariance += np.einsum('k,ki,kj->ij', w, residual, residual)
         corrected = covariance - (np.eye(2) * reg_covar if remove_reg_covar else 0.)
+        if group_callback is not None:
+            group_callback(group, gm, mu, covariance, corrected)
         root = covariance_to_diffusion(corrected, dt)
         root_reg = covariance_to_diffusion(covariance, dt)
         af[:, group.flat_indices] = (mu / dt)[:, None]

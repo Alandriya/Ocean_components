@@ -91,6 +91,33 @@ def run_selected_task(task, **settings):
                        f"{settings.get('resample_start_year', 1979)}-"
                        f"{settings.get('resample_end_year', 1989)}",
         )
+    elif task == "coefficient_validation":
+        from Coefficients.estimator_validation import run_coefficient_validation
+        return run_coefficient_validation(
+            files_path_prefix=root, names=names, period=(start_year, end_year),
+            mode=settings.get("validation_mode", "both"),
+            bins=settings.get("validation_bins", (6, 12, 24)),
+            reference_bin=settings.get("validation_reference_bin", 12),
+            synthetic_shape=settings.get("validation_synthetic_shape", (100, 100)),
+            scenarios=settings.get("validation_scenarios", ("separable", "coupled")),
+            run_tag=settings.get("validation_run_tag", "em10_v2"),
+            resume=settings.get("validation_resume", True),
+            replicates=settings.get("validation_replicates", 100),
+            sp_every=settings.get("validation_sp_every", 1),
+            era5_year=settings.get("validation_era5_year", 2025),
+            months=settings.get("validation_months", (1, 4, 7, 10)),
+            day_stride=settings.get("validation_day_stride", 7),
+            point_bins=settings.get("validation_point_bins", 100),
+            min_group_size=settings.get("validation_min_group_size", 5),
+            n_components=settings.get("n_components", 3),
+            n_init=settings.get("validation_n_init", 10),
+            reg_covar=settings.get("validation_reg_covar", 1e-6),
+            dt=settings.get("dt", 1.), seed=settings.get("validation_seed", 1979),
+            w2_cap=settings.get("validation_w2_cap", 128),
+            w2_points_per_component=settings.get("validation_w2_points_per_component", 512),
+            w2_refine_per_component=settings.get("validation_w2_refine_per_component", 2048),
+            w2_repeats=settings.get("validation_w2_repeats", 3), mask=mask,
+        )
     elif task == "quantile_diagnostics":
         from Coefficients.quantile_diagnostics import run_quantile_diagnostics
         chosen_periods = (periods if settings.get("quantile_all_periods", True)
@@ -704,6 +731,31 @@ def main():
     resample_progress_every = 10
 
     # --------------------------------------------------------------------------
+    # NP/SP ESTIMATOR VALIDATION: fixed-design Monte Carlo and daily ERA5.
+    task = "coefficient_validation"
+    validation_mode = "both"  # synthetic / era5 / both
+    validation_bins = (6, 12, 24)  # quantile intervals per coordinate
+    validation_reference_bin = 12
+    validation_synthetic_shape = (100, 100)
+    validation_scenarios = ("separable", "coupled")
+    validation_run_tag = "em10_v2"  # isolate results from the earlier experiment
+    validation_resume = True  # restart after the last complete synthetic replicate
+    validation_replicates = 100
+    validation_sp_every = 1  # use 10 for a faster preliminary check
+    validation_era5_year = 2025
+    validation_months = (1, 4, 7, 10)
+    validation_day_stride = 7  # use 1 for every transition in the selected months
+    validation_point_bins = 100  # fixed scalar baseline resolution
+    validation_min_group_size = 5
+    validation_n_init = 10  # production EM initialization count
+    validation_reg_covar = 1e-6
+    validation_seed = 1979
+    validation_w2_cap = 128  # small cells use every empirical increment
+    validation_w2_points_per_component = 512  # powers of two for Sobol sampling
+    validation_w2_refine_per_component = 2048
+    validation_w2_repeats = 3
+
+    # --------------------------------------------------------------------------
     # DAILY QUANTILE DIAGNOSTICS: current 1D/2D routes retained.
     # task = "quantile_diagnostics"
     quantile_all_periods = True
@@ -882,7 +934,7 @@ def main():
     empirical_bins = 60
     checkerboard_bins = 50
 
-    task = "copula_fp2d_compare"  # daily: samples_per_day = 1; reuse fp2d_method/bins
+    # task = "copula_fp2d_compare"  # daily: samples_per_day = 1; reuse fp2d_method/bins
     # task = "copula_quintiles"  # use cached copula NPZ/JSON, no refitting
     copula_quintile_classes = 5
     copula_quintile_all_periods = False

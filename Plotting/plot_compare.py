@@ -679,3 +679,141 @@ def plot_map_compare(files_path_prefix: str,
         fig.savefig(files_path_prefix + f'Components/plots/{coeff_type}_{flux_type}/{pic_num:05d}.png')
         pic_num += 1
     return
+
+
+def plot_coefficient_validation(files_path_prefix, names, period, *,
+                                mode="auto", run_tag="em10_v2", language="en", dpi=300):
+    """Render compact estimator validation figures without refitting estimates.
+
+    files_path_prefix, names, period and run_tag identify numerical results.
+    mode selects auto/synthetic/era5/both; language is en or ru and dpi sets
+    output resolution. Returns a list of saved paths.
+    """
+    import csv
+    from pathlib import Path
+
+    from Plotting.paths import plot_path
+    from Plotting.language import plot_language_context
+
+    if mode not in ("auto", "synthetic", "era5", "both"):
+        raise ValueError("Invalid validation plot mode")
+    source = (Path(files_path_prefix) / "Functional" / "Diagnostics" / "coefficient_validation" /
+              f"{names[0]}-{names[1]}" / f"{period[0]}-{period[1]}" / run_tag)
+    parts = ("Diagnostics", "coefficient_validation", f"{names[0]}-{names[1]}",
+             f"{period[0]}-{period[1]}", run_tag)
+    paths = []
+
+    def read_rows(path):
+        """Load a summary CSV at path, ordered by the quantile resolution."""
+        with path.open(encoding="utf-8", newline="") as handle:
+            return sorted(list(csv.DictReader(handle)), key=lambda row: int(row["N"]))
+
+    def label(en, ru):
+        """Select English or Russian axis and legend text."""
+        return ru if language == "ru" else en
+
+    def draw(ax, rows, key, text, *, style="-", sqrt=False):
+        """Plot a summary metric against N using optional root transformation."""
+        y = np.array([float(row[key]) for row in rows])
+        if sqrt:
+            y = np.sqrt(y)
+        ax.plot([int(row["N"]) for row in rows], y, style, marker="o", label=text)
+        ax.set_xticks([int(row["N"]) for row in rows])
+        ax.set_xlabel(r"$N_G$")
+        ax.grid(alpha=0.25)
+
+    def save(fig, filename):
+        """Save figure under the central Plots path and record its location."""
+        target = plot_path(files_path_prefix, *parts, filename)
+        fig.tight_layout()
+        fig.savefig(target, dpi=dpi, bbox_inches="tight")
+        plt.close(fig)
+        paths.append(target)
+
+    def synthetic_figure(rows, scenario):
+        """Plot first-moment risk, drift, diagonal and cross-diffusion errors."""
+        fig, grid = plt.subplots(2, 2, figsize=(11, 8.5))
+        axes = grid.ravel()
+        draw(axes[0], rows, "mse_first_moment", label("Monte Carlo", "Монте-Карло"))
+        draw(axes[0], rows, "exact_conditional_mse", label("Exact conditional MSE", "Точная условная оценка"), style="--")
+        draw(axes[0], rows, "theorem_bound", label("Theorem bound", "Оценка сверху"), style=":")
+        axes[0].set_ylabel(label("First moment MSE", "Средняя квадратическая\nпогрешность первого момента"))
+        for key, text, style in (("mse_NP_A_sp_subset", "NP", "-"), ("mse_SP_A_paired", "SP", "--"),
+                                 ("mse_point_A_sp_subset", label("Point", "Точечный"), ":")):
+            draw(axes[1], rows, key, text, style=style, sqrt=True)
+        axes[1].set_ylabel(label("Drift RMSE", "СКО оценки сноса"))
+        for key, text, style in (("mse_NP_D_diag_sp_subset", "NP", "-"), ("mse_SP_D_diag_paired", "SP", "--"),
+                                 ("mse_point_D_sp_subset", label("Point (centered)", "Точечный (центр.)"), ":")):
+            draw(axes[2], rows, key, text, style=style, sqrt=True)
+        axes[2].set_ylabel(label("Diagonal D RMSE", "СКО диагонали D"))
+        draw(axes[3], rows, "mse_NP_D12_sp_subset", "NP", sqrt=True)
+        draw(axes[3], rows, "mse_SP_D12", "SP", style="--", sqrt=True)
+        axes[3].set_ylabel(label(r"$D_{12}$ RMSE", r"СКО оценки $D_{12}$"))
+        for ax in axes:
+            ax.legend(fontsize=9)
+        save(fig, f"synthetic_{scenario}_validation.png")
+
+    def wasserstein_figure(datasets):
+        """Plot sampled W2 and analytic coupling costs relative to the theorem bound."""
+        fig, grid = plt.subplots(1, len(datasets), figsize=(5 * len(datasets), 4.5), squeeze=False, sharey=True)
+        for ax, (title, rows) in zip(grid[0], datasets):
+            good = [row for row in rows if float(row["w2_squared_bound"]) > 0]
+            for key, marker, offset, text in (
+                    ("w2_squared_approx", "o", -0.12, label("Sampled OT", "Выборочная оценка")),
+                    ("w2_squared_coupling_upper", "s", 0.12, label("Coupling upper bound", "Оценка по сопряжению"))):
+                x = np.array([int(row["N"]) for row in good], float) + offset
+                ratio = np.array([float(row[key]) / float(row["w2_squared_bound"]) for row in good])
+                ax.scatter(x, ratio, marker=marker, alpha=0.7, s=24, label=text)
+            ax.axhline(1, color="0.35", linestyle="--", linewidth=1)
+            ax.set_title(title)
+            ax.set_xlabel(r"$N_G$")
+            ax.set_xticks(sorted({int(row["N"]) for row in rows}))
+            ax.set_yscale("symlog", linthresh=0.01)
+            ax.grid(alpha=0.2)
+            ax.legend(fontsize=8)
+        grid[0, 0].set_ylabel(label("Ratio to the theorem bound", "Отношение к оценке сверху"))
+        save(fig, "wasserstein_validation.png")
+
+    datasets = []
+    with plot_language_context(language):
+        if mode in ("synthetic", "both", "auto"):
+            found = False
+            for scenario, title in (("separable", label("Separable model", "Раздельная зависимость")),
+                                    ("coupled", label("Coupled model", "Совместная зависимость"))):
+                directory = source / f"synthetic_{scenario}"
+                summary = directory / "synthetic_summary.csv"
+                if not summary.is_file():
+                    continue
+                found = True
+                synthetic_figure(read_rows(summary), scenario)
+                w2 = directory / "synthetic_w2.csv"
+                if w2.is_file():
+                    datasets.append((title, read_rows(w2)))
+            if not found and mode in ("synthetic", "both"):
+                raise FileNotFoundError(f"No synthetic validation summaries in {source}")
+        era5 = source / "era5"
+        if mode in ("era5", "both") or (mode == "auto" and (era5 / "era5_summary.csv").exists()):
+            rows = read_rows(era5 / "era5_summary.csv")
+            fig, axes = plt.subplots(1, 3, figsize=(15, 4.5))
+            draw(axes[0], rows, "coverage", label("Retained nodes", "Сохраненные узлы"))
+            ax_min = min(float(row["coverage"]) for row in rows)
+            axes[0].set_ylim(max(0, ax_min - 0.002), 1.0)
+            for line in axes[0].lines:
+                line.set_clip_on(False)
+            axes[0].set_ylabel(label("Fraction of valid nodes", "Доля допустимых узлов"))
+            draw(axes[1], rows, "rmse_A_vs_point", label("Versus point", "С точечным"))
+            draw(axes[1], rows, "rmse_A_vs_reference", label("Versus reference", "С опорным"), style="--")
+            axes[1].set_ylabel(label("Drift RMS difference", "СКО разности сноса"))
+            draw(axes[2], rows, "rmse_D_diag_vs_point_centered", label("Point (centered)", "Точечный (центр.)"))
+            draw(axes[2], rows, "rmse_D_diag_vs_point_raw", label("Point (raw)", "Точечный (нецентр.)"), style="--")
+            axes[2].set_ylabel(label("Diagonal D RMS difference", "СКО разности диагонали D"))
+            for ax in axes:
+                ax.legend(fontsize=9)
+            save(fig, "era5_validation.png")
+            if (era5 / "era5_w2.csv").is_file():
+                datasets.append(("ERA5", read_rows(era5 / "era5_w2.csv")))
+        if datasets:
+            wasserstein_figure(datasets)
+    if not paths:
+        raise FileNotFoundError(f"No validation summaries in {source}; run main.py first")
+    return paths

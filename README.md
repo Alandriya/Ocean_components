@@ -228,6 +228,7 @@ The current task catalogue includes:
 | `fp2d_validate`, `fp_followup_validate` | Run validation workflows for the 2D Fokker–Planck solver and hybrid tails. |
 | `extract_1d_features` | Extract point-based historical meteorological features. |
 | `quantile_diagnostics`, `quantile_diagnostics_1d` | Run daily 2D or 1D quantile diagnostics. |
+| `coefficient_validation` | Validate NP/SP moments and compare quantile resolutions and the scalar point baseline. |
 | `quantile_hourly`, `quantile_hourly_resampling` | Analyse hourly GRIB data and the effect of temporal/spatial thinning. |
 | `grib`, `grib-check` | Process GRIB input or compare old and new grouped arrays. |
 | `collect` | Collect selected period variables into a single array. |
@@ -395,3 +396,96 @@ If you use this repository in your work, please consider citing the relevant pub
 - Belyaev K., Gorshenin A., Korolev V., Osipova A. “Comparison of statistical approaches for reconstructing random coefficients in the problem of stochastic modeling of air–sea heat flux increments.” *Mathematics*, 2024, vol. 12, no. 2, article 288. [https://doi.org/10.3390/math12020288](https://doi.org/10.3390/math12020288)
 - Gorshenin A. K., Osipova A. A., Belyaev K. P. “Eigenvector decomposition for joint analysis of spatial characteristics in the North Atlantic from 1979 to 2024.” *Computers & Geosciences*, 2026, vol. 207, article 106062. [https://doi.org/10.1016/j.cageo.2025.106062](https://doi.org/10.1016/j.cageo.2025.106062)
 - Osipova A. A. “Statistical analysis of the equivalence of algorithms for estimating the parameters of dynamical-stochastic models of ocean–atmosphere turbulent heat exchange.” *Systems and Means of Informatics*, 2026, vol. 36, no. 2, pp. 40–61. [https://doi.org/10.14357/08696527260203](https://doi.org/10.14357/08696527260203)
+
+### Compact coefficient-estimator validation (version 2)
+
+The `coefficient_validation` task in `main.py` runs the numerical comparison.
+The default settings are 10 EM initializations per group, 100 independent
+Monte Carlo replicates per synthetic scenario, joint resolutions 6, 12 and 24
+intervals per coordinate and 20 daily ERA5 transitions (every seventh day
+in January, April, July and October 2025). The original point method uses
+100 fixed scalar quantile intervals and is not changed by the joint window.
+The minimum group size is 5.
+
+Use `validation_mode = "synthetic"`, `"era5"` or `"both"`.
+The two default synthetic scenarios are:
+
+- `separable`: the previous exact experiment. Drift is
+  `(-0.4*x0, -0.6*x1)`, and each noise scale depends on its own coordinate.
+- `coupled`: drift is `(-0.4*x0 - 0.65*x1, 0.65*x0 - 0.6*x1)`;
+  the noise scales are `0.25 + 0.1*tanh(0.7*x0 + 0.6*x1)` and
+  `0.35 + 0.1*tanh(0.6*x0 - 0.7*x1)`.
+
+Both use independent initial coordinates uniform on [-2, 2], the same fixed
+initial design and random innovation seeds, correlated Gaussian Euler
+increments with correlation 0.4, and the same Lipschitz/trace-bound
+construction. The Lipschitz constant is computed from the drift matrix's
+spectral norm times dt; the trace bound is dt times the sum of squared
+maximum noise scales. In the coupled scenario the scalar point baseline
+cannot recover the joint conditional coefficients, so its errors quantify
+loss from omitting a conditioning coordinate as well as finite-sample error.
+The point method does not estimate cross-diffusion.
+
+Use `validation_scenarios = ("coupled",)` to run a single scenario.
+`validation_resume = True` restarts each synthetic scenario from the last
+completed replicate, including the saved RNG state. A changed configuration
+requires a new `validation_run_tag` or `validation_resume = False`;
+do not run concurrent processes against the same scenario/output directory.
+The ERA5 stage is recalculated when requested. A complete run with two models
+and ten starts can take several hours on a laptop. For a smoke test, use a
+different tag, fewer replicates, and fewer initializations.
+
+Input for ERA5 is the existing daily paired field and ocean mask; select the
+period containing the requested dates (default 1979–2026). Outputs are under
+`DATA_ROOT/Functional/Diagnostics/coefficient_validation/<pair>/<period>/em10_v2/`,
+in subdirectories `synthetic_separable/`, `synthetic_coupled/` and `era5/`.
+The tag isolates the new run from the old flat directory and preserves the
+earlier results. No input fields or existing coefficient caches are modified.
+
+- `synthetic_replicates.csv`, `synthetic_summary.csv`: matched-node losses,
+  exact conditional MSE and its theoretical upper bound, Monte Carlo standard
+  error, window widths and group sizes, moment residuals, total fitted and
+  nonconverged groups, full-matrix D and off-diagonal D12 errors.
+- `era5_daily.csv`, `era5_summary.csv`, `era5_monthly_summary.csv`: descriptive
+  matched-node differences against the reference resolution and the scalar
+  point baseline. These are differences between estimates, not ground-truth
+  errors. Spatial nodes and successive days are not treated as independent.
+- `synthetic_w2.csv`, `era5_w2.csv`: representative small, medium and large
+  cells, the squared theoretical bound, and two independent calculations.
+  Weighted discrete OT compares the empirical support with samples from
+  each fitted Gaussian (scrambled Sobol draws with exactly preserved mixture
+  weights). Every empirical increment is used when the group has at most
+  `validation_w2_cap` values (128). For larger groups, all empirical mass is
+  retained by compression into weighted representatives; the explicit
+  compression cost bounds the change in W2. The sampled lower/upper columns
+  account for compression only, not the mixture discretization error.
+  Each Gaussian uses 512 support points per scramble, increased to 2048 when
+  the median sampled estimate approaches the theoretical bound; three
+  scrambles are performed. The approximation may still exceed the bound.
+  The additional `w2_squared_coupling_upper` transports the **full** empirical
+  measure to discrete Gaussian labels, then draws conditionally independently
+  from each Gaussian. Its cost is an upper bound for the continuous-mixture
+  W2 squared, independent of sampling and empirical compression. The CSV
+  records marginal residuals and numerical comparison with the theorem bound.
+  Both coordinates must have compatible units (the default pair is heat flux).
+- `stat_tests.csv`: Friedman tests and paired Wilcoxon comparisons of losses
+  against the point baseline **and between every pair of joint resolutions**,
+  with Holm correction across all pairwise comparisons within each metric and
+  method. Full-D and cross-D12 comparisons are also included, without a point
+  baseline. A negative median loss difference favors the first named method.
+- Config JSON, NPZ files and restart checkpoints store settings, the fixed
+  initial design, quantile edges and seed state.
+
+The scalar point reconstruction follows the fixed-grid transition-frequency
+method in [Belyaev et al. (2024), Sections 3.1–3.2](https://doi.org/10.3390/math12020288).
+Both the uncentered second moment and a centered version are reported for
+comparison with the diagonal of D = B B^T.
+
+The corresponding task in `main_plotter.py` uses the matching
+`validation_run_tag` to plot cached results beneath
+`DATA_ROOT/Plots/Diagnostics/coefficient_validation/<pair>/<period>/em10_v2/`.
+Two synthetic comparison figures, one ERA5 figure and a Wasserstein
+comparison figure are generated when all results are available.
+
+Run regression tests with
+`python -m unittest discover -s tests -p test_estimator_validation.py -v`.

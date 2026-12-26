@@ -105,3 +105,50 @@ def create_synthetic_data_1d(files_path_prefix: str,
     np.save(f'{files_path_prefix}Synthetic/B_full.npy', b)
     np.save(f'{files_path_prefix}Synthetic/A_full.npy', a)
     return
+
+
+def validation_model(state, dt=1.0, scenario="separable"):
+    """Return exact Euler increment mean, D, Lipschitz and trace bounds.
+
+    state : ndarray, (..., 2)
+        Fixed initial states in both coordinates.
+    dt : float
+        Positive time step. D is the instantaneous diffusion covariance.
+    scenario : str
+        "separable" reproduces the previous experiment. "coupled" uses
+        cross-coordinate drift and cross-coordinate dependent noise scales.
+        Both have additive conditionally Gaussian Euler increments.
+    """
+    state = np.asarray(state, dtype=float)
+    if scenario == "separable":
+        # Preserve the previous design, formula and random draws exactly.
+        a = -state * np.array([0.4, 0.6])
+        scale = np.array([0.25, 0.35]) + 0.1 * np.tanh(state)
+        lipschitz = 0.6
+    elif scenario == "coupled":
+        drift_matrix = np.array([[-0.4, -0.65], [0.65, -0.6]])
+        scale_matrix = np.array([[0.7, 0.6], [0.6, -0.7]])
+        a = state @ drift_matrix.T
+        scale = np.array([0.25, 0.35]) + 0.1 * np.tanh(state @ scale_matrix.T)
+        lipschitz = float(np.linalg.norm(drift_matrix, ord=2))
+    else:
+        raise ValueError(f"Unknown synthetic validation scenario: {scenario}")
+    d = np.empty((*state.shape[:-1], 2, 2), dtype=float)
+    d[..., 0, 0] = scale[..., 0] ** 2
+    d[..., 1, 1] = scale[..., 1] ** 2
+    d[..., 0, 1] = d[..., 1, 0] = 0.4 * scale[..., 0] * scale[..., 1]
+    return dt * a, d, dt * lipschitz, dt * (0.35 ** 2 + 0.45 ** 2)
+
+
+def simulate_validation_step(state, rng, dt=1.0, scenario="separable"):
+    """Simulate independent Euler increments for the chosen validation scenario.
+
+    state : ndarray, (..., 2)
+        Fixed initial states; rng is a NumPy Generator; dt is the time step;
+        scenario selects the separable or coupled conditional model.
+    """
+    mean, d, _, _ = validation_model(state, dt, scenario)
+    z = rng.standard_normal(state.shape)
+    z[..., 1] = 0.4 * z[..., 0] + np.sqrt(1 - 0.4 ** 2) * z[..., 1]
+    scale = np.sqrt(np.diagonal(d, axis1=-2, axis2=-1) * dt)
+    return state + mean + scale * z
